@@ -95,7 +95,6 @@ These are **prototype local testing tokens** (replace before any non-local deplo
 - **Containerized Unit & Invariant Tests (offline)**: `make test`
 - **Containerized Lint**: `make lint`
 - **Stop Stack (preserving DB volumes)**: `make down`
-- **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [GROQ_SETUP.md](GROQ_SETUP.md) | [BENCHMARKS.md](BENCHMARKS.md)
 
 ### Benchmarking (Run-ID Isolated)
 ```powershell
