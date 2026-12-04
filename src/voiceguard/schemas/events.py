@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_METADATA_BYTES = 4096
 MAX_METADATA_DEPTH = 4
@@ -261,7 +261,7 @@ class WorkflowEventAck(BaseModel):
 
 
 class ReviewResolutionIn(BaseModel):
-    """Explicit auditable reviewer resolution for NEEDS_REVIEW / INCONCLUSIVE findings."""
+    """Explicit auditable reviewer resolution requiring explicit finding selection."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -276,6 +276,28 @@ class ReviewResolutionIn(BaseModel):
         if value not in (ViolationStatus.RESOLVED_COMPLIANT, ViolationStatus.RESOLVED_NON_COMPLIANT):
             raise ValueError("Resolution outcome must be RESOLVED_COMPLIANT or RESOLVED_NON_COMPLIANT")
         return value
+
+    @model_validator(mode="after")
+    def validate_explicit_selection(self) -> "ReviewResolutionIn":
+        if self.violation_id is not None and self.violation_ids is not None:
+            raise ValueError("Specify either violation_id or violation_ids, not both.")
+        if self.violation_id is None and self.violation_ids is None:
+            raise ValueError("Explicit finding selection required: provide violation_id or violation_ids.")
+        if self.violation_id is not None:
+            cleaned = self.violation_id.strip()
+            if not cleaned:
+                raise ValueError("violation_id cannot be blank or whitespace-only.")
+            self.violation_id = cleaned
+        if self.violation_ids is not None:
+            if len(self.violation_ids) == 0:
+                raise ValueError("violation_ids cannot be empty.")
+            cleaned_list = [vid.strip() for vid in self.violation_ids]
+            if any(not vid for vid in cleaned_list):
+                raise ValueError("violation_ids cannot contain blank entries.")
+            if len(cleaned_list) != len(set(cleaned_list)):
+                raise ValueError("Duplicate violation_ids are not allowed.")
+            self.violation_ids = cleaned_list
+        return self
 
 
 class BatchItemResult(BaseModel):

@@ -706,27 +706,8 @@ def test_priority_8_retry_next_retry_at_and_workflow_integrity_idempotency(mem_s
     factory, bundle = mem_session_factory
     settings = _base_settings()
     broker = InMemoryBroker(subscribe_topics=[settings.kafka_topic_retry])
-
-    future_due = (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
-    msg = BrokerMessage(
-        topic=settings.kafka_topic_retry,
-        key="c-p8",
-        value={"event_id": "p8-e1", "call_id": "c-p8", "retry_attempt": 1, "next_retry_at": future_due},
-    )
-    with factory() as s:
-        outcome = process_broker_message(s, msg, broker, bundle, settings)
-    assert outcome == "DEFERRED"
-    assert len(broker.topics[settings.kafka_topic_retry]) == 1
-
-    # Concurrent duplicate workflow IntegrityError translates to idempotent ack
     base = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
-    wf_in = WorkflowEventIn(
-        external_event_id="p8-wf-race",
-        event_type=WorkflowEventType.HANDOVER_REQUESTED,
-        actor_id="acd",
-        provenance="acd",
-        occurred_at=base,
-    )
+
     with factory() as s:
         ingest_transcript_event(
             s,
@@ -741,6 +722,27 @@ def test_priority_8_retry_next_retry_at_and_workflow_integrity_idempotency(mem_s
             ),
             settings,
         )
+
+    future_due = (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
+    msg = BrokerMessage(
+        topic=settings.kafka_topic_retry,
+        key="c-p8",
+        value={"event_id": "p8-e1", "call_id": "c-p8", "retry_attempt": 1, "next_retry_at": future_due},
+    )
+    with factory() as s:
+        outcome = process_broker_message(s, msg, broker, bundle, settings)
+    assert outcome == "DEFERRED"
+    assert len(broker.topics[settings.kafka_topic_retry]) == 0
+
+    # Concurrent duplicate workflow IntegrityError translates to idempotent ack
+    wf_in = WorkflowEventIn(
+        external_event_id="p8-wf-race",
+        event_type=WorkflowEventType.HANDOVER_REQUESTED,
+        actor_id="acd",
+        provenance="acd",
+        occurred_at=base,
+    )
+    with factory() as s:
         ack1 = ingest_workflow_event(s, "c-p8", wf_in, actor_role="workflow")
         assert ack1.duplicate is False
 

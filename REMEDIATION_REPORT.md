@@ -64,3 +64,27 @@
 ## Unresolved / Out-of-Scope Notes
 - **Demo Replay Against Pre-Existing Volume**: Re-running `docker compose run --rm demo` against the pre-existing persistent PostgreSQL volume hit `409 Conflict` on `demo-c1-wf-1` because `routes.py` now binds `actor_id`/`provenance` to authenticated role (`workflow:kyc-engine`, `authenticated:workflow`), altering `payload_hash` compared to the prior commit's seeded `demo-c1-wf-1` row. Fresh `demo` calls or unique `external_event_id`s replay idempotently.
 - **Scale & Deployment**: Horizontal API/Kafka partition scaling (>1), TLS ingress termination, and Yubi compliance approval (`approved_by_yubi: false`) remain outside prototype scope.
+
+---
+
+## Part III: Final Targeted Security and Reliability Patch
+
+### FIX C-01 – Reviewer Credentials Must Not Authorize Transcript Ingestion
+- **Root Cause**: `require_ingest_auth` in `src/voiceguard/api/auth.py` accepted `API_REVIEWER_TOKEN` on `/api/v1/events` and `/api/v1/events/batch`.
+- **Files Modified**: `src/voiceguard/api/auth.py`, `tests/integration/test_pipeline_e2e.py`, `tests/integration/test_postgres_kafka_invariants.py`, `benchmarks/locustfile.py`, `scripts/run_demo.py`, `tests/unit/test_final_security_patch.py`.
+- **Implementation**: Restricted `require_ingest_auth` strictly to `API_INGEST_TOKEN`, explicitly rejecting `API_REVIEWER_TOKEN` and `API_WORKFLOW_TOKEN` with `403 Forbidden`. Updated integration tests, demo, and Locust benchmark to separate `API_INGEST_TOKEN` (ingestion) from `API_REVIEWER_TOKEN` (audit/review queries).
+
+### FIX C-02 – Historical Reviewer-Created Workflow Events Must Not Be Trusted
+- **Root Cause**: `_TRUSTED_WORKFLOW_ROLES` in `src/voiceguard/detection/engine.py` included `"reviewer"`, and `resolve_active_authorized_agent` in `src/voiceguard/ingestion/service.py` accepted `WorkflowEvent.actor_role.in_(("workflow", "reviewer"))`, allowing historical reviewer-created operational rows to affect P03, P07, or agent authorization.
+- **Files Modified**: `src/voiceguard/detection/engine.py`, `src/voiceguard/ingestion/service.py`, `tests/unit/test_final_security_patch.py`.
+- **Implementation**: Narrowed `_TRUSTED_WORKFLOW_ROLES = frozenset({"workflow"})`, classified non-`workflow` verification events as `UNTRUSTED_LEGACY_ROLE(<role>)`, and restricted `resolve_active_authorized_agent` to `actor_role == "workflow"` without deleting or mutating historical DB rows (`REVIEW_RESOLUTION` audit rows remain preserved). No schema migration required.
+
+### FIX H-01 – Prevent Kafka Retry-Topic Busy Loops
+- **Root Cause**: `process_broker_message` in `src/voiceguard/messaging/worker.py` immediately published failed retries and early `next_retry_at` messages back onto `kafka_topic_retry`, causing immediate re-consumption loops.
+- **Files Modified**: `src/voiceguard/messaging/worker.py`, `src/voiceguard/messaging/outbox_publisher.py`, `tests/unit/test_second_stage_remediation.py`, `tests/unit/test_final_security_patch.py`.
+- **Implementation**: Replaced immediate retry-topic publication with `_schedule_durable_retry`, persisting `OutboxEvent(topic=kafka_topic_retry, status="RETRY_PENDING", next_attempt_at=next_retry_at, ...)` atomically with `ProcessingFailure` prior to Kafka offset commit. `outbox_publisher.py` publishes due retries only when `next_attempt_at <= current_time`, and `drain_broker_messages` filters scheduled retry publication with `statuses=("RETRY_PENDING",)`.
+
+### FIX H-02 – Require Explicit Finding Selection for Review Resolution
+- **Root Cause**: `ReviewResolutionIn` (`src/voiceguard/schemas/events.py`) and `resolve_call_reviews` (`src/voiceguard/ingestion/service.py`) permitted omitting both `violation_id` and `violation_ids`, allowing accidental bulk approval of all pending findings on a call.
+- **Files Modified**: `src/voiceguard/schemas/events.py`, `src/voiceguard/ingestion/service.py`, `tests/unit/test_security_and_hardening_regression.py`, `tests/unit/test_final_security_patch.py`.
+- **Implementation**: Added `@model_validator(mode="after")` on `ReviewResolutionIn` requiring either `violation_id` or a non-empty, unique `violation_ids` list (rejecting missing, empty, duplicate, blank, or contradictory selections with HTTP `422`), and enforced strict call ownership + resolvable status (`NEEDS_REVIEW`/`INCONCLUSIVE`) checks in `resolve_call_reviews` while preserving immutable `REVIEW_RESOLUTION` audit records.

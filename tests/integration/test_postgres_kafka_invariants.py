@@ -40,6 +40,7 @@ PG_URL = os.getenv(
     "postgresql+psycopg://voiceguard:voiceguard@127.0.0.1:5432/voiceguard",
 )
 KAFKA_BROKERS = os.getenv("VOICEGUARD_TEST_KAFKA", "127.0.0.1:9092")
+INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
 
@@ -61,7 +62,7 @@ def _pg_settings(**overrides) -> Settings:
 def test_concurrent_event_and_duplicate_ingestion_real_postgres_kafka() -> None:
     """Scenarios 1 & 2: concurrent event ingestion & concurrent duplicate delivery via live API."""
     tag = uuid4().hex[:8]
-    headers = {"Authorization": f"Bearer {REVIEWER_TOKEN}"}
+    headers = {"Authorization": f"Bearer {INGEST_TOKEN}"}
 
     # 1. Concurrent event ingestion across 8 distinct calls
     def _post_call(idx: int) -> int:
@@ -107,7 +108,8 @@ def test_concurrent_event_and_duplicate_ingestion_real_postgres_kafka() -> None:
 
     # Wait for live worker to process duplicate call and verify exactly 1 audit run + 1 violation
     deadline = time.time() + 20.0
-    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=headers) as c:
+    reviewer_headers = {"Authorization": f"Bearer {REVIEWER_TOKEN}"}
+    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=reviewer_headers) as c:
         while time.time() < deadline:
             r = c.get(f"/api/v1/calls/{dup_ev['call_id']}/audit")
             if r.status_code == 200 and len(r.json()["audit_runs"]) == 1:

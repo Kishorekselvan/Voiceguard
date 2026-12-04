@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000")
+INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 WORKFLOW_TOKEN = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", "dev-workflow-token"))
 
@@ -39,12 +40,13 @@ def test_live_pipeline_end_to_end_via_api_kafka_postgres() -> None:
         },
     ]
 
+    ingest_headers = {"Authorization": f"Bearer {INGEST_TOKEN}"}
     headers = {"Authorization": f"Bearer {REVIEWER_TOKEN}"}
     with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=headers) as client:
         ready = client.get("/ready")
         assert ready.status_code == 200
 
-        resp1 = client.post("/api/v1/events", json=events[0])
+        resp1 = client.post("/api/v1/events", json=events[0], headers=ingest_headers)
         assert resp1.status_code == 202
         wf_resp = client.post(
             f"/api/v1/calls/{call_id}/workflow-events",
@@ -60,7 +62,7 @@ def test_live_pipeline_end_to_end_via_api_kafka_postgres() -> None:
             headers={"Authorization": f"Bearer {WORKFLOW_TOKEN}"},
         )
         assert wf_resp.status_code == 202
-        resp2 = client.post("/api/v1/events", json=events[1])
+        resp2 = client.post("/api/v1/events", json=events[1], headers=ingest_headers)
         assert resp2.status_code == 202
 
         deadline = time.time() + 20.0

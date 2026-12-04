@@ -40,17 +40,19 @@ def _publish_outbox_model_batch(
     now: datetime | None = None,
     publisher_id: str | None = None,
     mark_transcript_published: bool = False,
+    statuses: tuple[str, ...] | None = None,
 ) -> int:
     current_time = now or datetime.now(UTC)
     lease_seconds = getattr(settings, "outbox_lease_seconds", OUTBOX_LEASE_SECONDS)
     lease_cutoff = current_time - timedelta(seconds=lease_seconds)
     worker_tag = publisher_id or f"outbox-{os.getpid()}"
+    target_statuses = statuses or OUTBOX_DUE_STATUSES
 
     stmt = (
         select(model_cls)
         .where(
             or_(
-                (model_cls.status.in_(OUTBOX_DUE_STATUSES)) & (model_cls.next_attempt_at <= current_time),
+                (model_cls.status.in_(target_statuses)) & (model_cls.next_attempt_at <= current_time),
                 (model_cls.status == "PUBLISHING") & (model_cls.locked_at <= lease_cutoff),
             )
         )
@@ -188,6 +190,7 @@ def publish_pending_outbox_batch(
     settings: Settings,
     now: datetime | None = None,
     publisher_id: str | None = None,
+    statuses: tuple[str, ...] | None = None,
 ) -> int:
     """Claim due intake outbox records with lease tokens and publish to Kafka."""
     return _publish_outbox_model_batch(
@@ -198,6 +201,7 @@ def publish_pending_outbox_batch(
         now=now,
         publisher_id=publisher_id,
         mark_transcript_published=True,
+        statuses=statuses,
     )
 
 

@@ -11,6 +11,7 @@ import httpx
 
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 SAMPLES_PATH = Path(os.getenv("DEMO_SAMPLES_PATH", "data/samples/synthetic_conversations.json"))
+INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
 
@@ -142,12 +143,15 @@ def main() -> int:
         )
 
         t0 = time.perf_counter()
-        workflow_token = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", REVIEWER_TOKEN))
+        ingest_headers = {"Authorization": f"Bearer {INGEST_TOKEN}"} if INGEST_TOKEN else {}
+        workflow_token = os.getenv(
+            "VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", "dev-workflow-token")
+        )
         wf_headers = {"Authorization": f"Bearer {workflow_token}"} if workflow_token else {}
         for scenario in scenarios:
             wf_by_seq = {int(w["after_sequence"]): w["payload"] for w in scenario.get("workflow_events", [])}
             for ev in scenario["events"]:
-                resp = client.post("/api/v1/events", json=ev)
+                resp = client.post("/api/v1/events", json=ev, headers=ingest_headers)
                 resp.raise_for_status()
                 ack = resp.json()
                 print(

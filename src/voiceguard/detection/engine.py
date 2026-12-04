@@ -36,7 +36,7 @@ class EscalationState(StrEnum):
     REFUSED = "REFUSED"
 
 
-_TRUSTED_WORKFLOW_ROLES = frozenset({"workflow", "reviewer"})
+_TRUSTED_WORKFLOW_ROLES = frozenset({"workflow"})
 
 _HYPOTHETICAL_RE = re.compile(
     r"(?i)\b(?:for\s+example|hypothetically|suppose\s+(?:someone|an?\s+agent)|"
@@ -276,7 +276,7 @@ def compute_verification_context(
     - Completely ignores untrusted TranscriptTurn metadata.
     - Ordinary transcript text can initiate a challenge (new generation) or mark failure,
       but can NEVER transition into VERIFICATION_CONFIRMED.
-    - Only authenticated TrustedWorkflowEvent records (actor_role in {'workflow', 'reviewer'})
+    - Only authenticated TrustedWorkflowEvent records (actor_role == 'workflow')
       with valid state transitions can confirm verification within active session/generation/expiry.
     """
     ctx = VerificationContext(call_id=call_id)
@@ -321,7 +321,7 @@ def compute_verification_context(
 
         wf: TrustedWorkflowEvent = item
         if wf.actor_role not in _TRUSTED_WORKFLOW_ROLES:
-            ctx.transitions.append(f"wf:{wf.external_event_id}:REJECTED_UNAUTHORIZED({wf.actor_role})")
+            ctx.transitions.append(f"wf:{wf.external_event_id}:UNTRUSTED_LEGACY_ROLE({wf.actor_role})")
             continue
         if wf.external_event_id in seen_external_ids:
             ctx.transitions.append(f"wf:{wf.external_event_id}:DUPLICATE_IGNORED")

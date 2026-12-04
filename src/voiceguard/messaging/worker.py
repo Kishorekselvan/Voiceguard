@@ -3,6 +3,7 @@
 import random
 import signal
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from voiceguard.config import Settings, get_settings
-from voiceguard.database.models import ProcessingFailure, TranscriptEvent
+from voiceguard.database.models import OutboxEvent, ProcessingFailure, TranscriptEvent
 from voiceguard.database.session import create_db_engine, create_session_factory, run_migrations
 from voiceguard.evaluation.evaluator import OutOfOrderEventError, process_transcript_event
 from voiceguard.llm.ollama_client import OllamaAuditClient
@@ -23,7 +24,10 @@ from voiceguard.messaging.kafka_client import (
     MessageProducer,
     ensure_topics_exist,
 )
-from voiceguard.messaging.outbox_publisher import publish_pending_audit_result_outbox_batch
+from voiceguard.messaging.outbox_publisher import (
+    publish_pending_audit_result_outbox_batch,
+    publish_pending_outbox_batch,
+)
 from voiceguard.observability.logging import configure_logging, get_logger
 from voiceguard.policies.registry import PolicyBundle, load_policy_bundle, sync_policies_to_db
 
@@ -130,6 +134,50 @@ def _send_to_dlq(
     return "DLQ"
 
 
+def _schedule_durable_retry(
+    session: Session,
+    event_id: str,
+    call_id: str,
+    retry_topic: str,
+    retry_payload: dict[str, Any],
+    next_attempt: int,
+    next_retry_at: datetime,
+    error_message: str,
+) -> OutboxEvent:
+    """Persist or update a durable DB-backed delayed retry schedule in OutboxEvent."""
+    outbox = session.execute(select(OutboxEvent).where(OutboxEvent.event_id == event_id)).scalar_one_or_none()
+    if outbox is not None:
+        outbox.topic = retry_topic
+        outbox.partition_key = call_id
+        outbox.payload = retry_payload
+        outbox.status = "RETRY_PENDING"
+        outbox.retry_count = next_attempt
+        outbox.next_attempt_at = next_retry_at
+        outbox.locked_at = None
+        outbox.locked_by = None
+        outbox.lease_token = None
+        outbox.last_error = error_message
+        return outbox
+
+    te = session.execute(select(TranscriptEvent).where(TranscriptEvent.event_id == event_id)).scalar_one_or_none()
+    if te is None:
+        raise ValueError(f"Cannot schedule durable retry: TranscriptEvent '{event_id}' not found")
+
+    outbox = OutboxEvent(
+        event_id=event_id,
+        aggregate_id=call_id,
+        topic=retry_topic,
+        partition_key=call_id,
+        payload=retry_payload,
+        status="RETRY_PENDING",
+        retry_count=next_attempt,
+        next_attempt_at=next_retry_at,
+        last_error=error_message,
+    )
+    session.add(outbox)
+    return outbox
+
+
 def process_broker_message(
     session: Session,
     message: BrokerMessage,
@@ -137,6 +185,7 @@ def process_broker_message(
     bundle: PolicyBundle,
     settings: Settings,
     llm_client: OllamaAuditClient | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Process one Kafka message safely with durable AuditResultOutbox and exponential retry backoff."""
     if message.decode_error or not isinstance(message.value, dict):
@@ -174,19 +223,29 @@ def process_broker_message(
         )
 
     event_id = event_id_raw.strip()
+    current_time = now or datetime.now(UTC)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=UTC)
 
-    # Enforce next_retry_at on retry-topic messages so early deliveries are not processed prematurely
+    # Enforce next_retry_at via durable DB scheduling so early retry messages never busy-loop on Kafka
     if message.topic == settings.kafka_topic_retry and payload.get("next_retry_at"):
         try:
             due_at = datetime.fromisoformat(str(payload["next_retry_at"]))
             if due_at.tzinfo is None:
                 due_at = due_at.replace(tzinfo=UTC)
-            remaining_s = (due_at.astimezone(UTC) - datetime.now(UTC)).total_seconds()
-            if remaining_s > 0.1:
-                producer.publish(topic=settings.kafka_topic_retry, key=call_id, value=payload)
+            if due_at.astimezone(UTC) > current_time.astimezone(UTC):
+                _schedule_durable_retry(
+                    session=session,
+                    event_id=event_id,
+                    call_id=call_id,
+                    retry_topic=settings.kafka_topic_retry,
+                    retry_payload=payload,
+                    next_attempt=retry_attempt,
+                    next_retry_at=due_at.astimezone(UTC),
+                    error_message=str(payload.get("last_error") or "Deferred early retry"),
+                )
+                session.commit()
                 return "DEFERRED"
-            if remaining_s > 0:
-                time.sleep(remaining_s)
         except ValueError:
             pass
 
@@ -266,10 +325,16 @@ def process_broker_message(
         next_attempt = retry_attempt + 1
         if next_attempt <= settings.kafka_max_retries:
             backoff_s = compute_retry_backoff_seconds(next_attempt, settings)
-            next_retry_at = datetime.now(UTC) + timedelta(seconds=backoff_s)
-            if message.topic == settings.kafka_topic_retry and backoff_s > 0:
-                # Cap blocking sleep inside loop so unrelated messages are not starved long
-                time.sleep(min(backoff_s, 0.5))
+            next_retry_at = current_time + timedelta(seconds=backoff_s)
+            retry_payload = {
+                **payload,
+                "retry_attempt": next_attempt,
+                "backoff_seconds": backoff_s,
+                "next_retry_at": next_retry_at.isoformat(),
+                "last_error": str(exc),
+                "original_partition": message.partition,
+                "original_offset": message.offset,
+            }
 
             session.add(
                 ProcessingFailure(
@@ -280,42 +345,29 @@ def process_broker_message(
                     error_message=str(exc),
                     retry_count=next_attempt,
                     is_dead_letter=False,
-                    payload={**payload, "backoff_seconds": backoff_s, "next_retry_at": next_retry_at.isoformat()},
+                    payload=retry_payload,
                 )
             )
+            _schedule_durable_retry(
+                session=session,
+                event_id=event_id,
+                call_id=call_id,
+                retry_topic=settings.kafka_topic_retry,
+                retry_payload=retry_payload,
+                next_attempt=next_attempt,
+                next_retry_at=next_retry_at,
+                error_message=str(exc),
+            )
             session.commit()
-            try:
-                producer.publish(
-                    topic=settings.kafka_topic_retry,
-                    key=call_id,
-                    value={
-                        **payload,
-                        "retry_attempt": next_attempt,
-                        "backoff_seconds": backoff_s,
-                        "next_retry_at": next_retry_at.isoformat(),
-                        "last_error": str(exc),
-                    },
-                )
-            except Exception as retry_pub_exc:  # noqa: BLE001
-                return _send_to_dlq(
-                    session,
-                    producer,
-                    settings,
-                    event_id,
-                    call_id,
-                    payload,
-                    next_attempt,
-                    type(retry_pub_exc).__name__,
-                    str(retry_pub_exc),
-                )
             logger.warning(
-                "Worker routed failed message to retry topic with exponential backoff",
+                "Scheduled durable delayed retry in outbox with exponential backoff",
                 extra={
                     "extra_data": {
                         "event_id": event_id,
                         "call_id": call_id,
                         "retry_attempt": next_attempt,
                         "backoff_seconds": backoff_s,
+                        "next_retry_at": next_retry_at.isoformat(),
                         "error": str(exc),
                     }
                 },
@@ -335,13 +387,44 @@ def drain_broker_messages(
     settings: Settings,
     max_messages: int = 1000,
     llm_client: OllamaAuditClient | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    publish_due_retries: bool = True,
 ) -> dict[str, int]:
     """Process currently queued messages from a broker (used in tests and single-pass runs)."""
     stats = {"PROCESSED": 0, "RETRIED": 0, "DLQ": 0, "DLQ_PERSISTED_ONLY": 0, "DEFERRED": 0}
     blocked_partitions: dict[tuple[str, int], int] = {}
+    clock = now_fn or (lambda: datetime.now(UTC))
     for _ in range(max_messages):
         msg = consumer.poll_message(timeout_seconds=0.1)
         if msg is None:
+            if not publish_due_retries:
+                break
+            with session_factory() as session:
+                cur_now = clock()
+                published = publish_pending_outbox_batch(
+                    session, producer, settings, now=cur_now, statuses=("RETRY_PENDING",)
+                )
+                if published > 0:
+                    continue
+                # If a sub-100ms retry is scheduled (e.g. fast test settings), let it become due cleanly
+                soonest = session.execute(
+                    select(OutboxEvent.next_attempt_at)
+                    .where(OutboxEvent.status == "RETRY_PENDING")
+                    .order_by(OutboxEvent.next_attempt_at.asc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                if soonest is not None:
+                    soon_utc = soonest.replace(tzinfo=UTC) if soonest.tzinfo is None else soonest.astimezone(UTC)
+                    wait_s = (soon_utc - cur_now).total_seconds()
+                    if 0 < wait_s <= 0.1:
+                        time.sleep(wait_s + 0.005)
+                        if (
+                            publish_pending_outbox_batch(
+                                session, producer, settings, now=clock(), statuses=("RETRY_PENDING",)
+                            )
+                            > 0
+                        ):
+                            continue
             break
         part_key = (msg.topic, msg.partition)
         failed_offset = blocked_partitions.get(part_key)
@@ -365,6 +448,7 @@ def drain_broker_messages(
                     bundle=bundle,
                     settings=settings,
                     llm_client=llm_client,
+                    now=clock(),
                 )
         except SQLAlchemyError:
             blocked_partitions[part_key] = msg.offset
@@ -374,8 +458,6 @@ def drain_broker_messages(
             blocked_partitions.pop(part_key, None)
         consumer.commit_message(msg)
         stats[outcome] = stats.get(outcome, 0) + 1
-        if outcome == "DEFERRED":
-            time.sleep(0.02)
     return stats
 
 

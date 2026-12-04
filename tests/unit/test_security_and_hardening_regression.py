@@ -320,7 +320,11 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
         res = resolve_call_reviews(
             s,
             "conf-call",
-            ReviewResolutionIn(outcome=ViolationStatus.RESOLVED_COMPLIANT, rationale="Approved by QA"),
+            ReviewResolutionIn(
+                violation_id=viol.violation_id,
+                outcome=ViolationStatus.RESOLVED_COMPLIANT,
+                rationale="Approved by QA",
+            ),
             "reviewer",
         )
         assert res["call_status"] == AuditStatus.COMPLIANT.value

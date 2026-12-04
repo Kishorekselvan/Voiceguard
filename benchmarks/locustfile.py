@@ -18,6 +18,7 @@ _SAMPLE_UTTERANCES = [
 
 _RUN_TAG = uuid4().hex[:6]
 _CALL_SEQ = count(1)
+_INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 _AUTH_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 _WORKFLOW_TOKEN = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", "dev-workflow-token"))
 
@@ -32,6 +33,7 @@ class VoiceGuardUser(HttpUser):
 
     def on_start(self) -> None:
         self.client.trust_env = False
+        self.ingest_headers = {"Authorization": f"Bearer {_INGEST_TOKEN}"} if _INGEST_TOKEN else {}
         self.auth_headers = {"Authorization": f"Bearer {_AUTH_TOKEN}"} if _AUTH_TOKEN else {}
         self.wf_headers = {"Authorization": f"Bearer {_WORKFLOW_TOKEN}"} if _WORKFLOW_TOKEN else self.auth_headers
         idx = next(_CALL_SEQ)
@@ -59,7 +61,7 @@ class VoiceGuardUser(HttpUser):
             "text": text,
             "metadata": {"benchmark": True},
         }
-        self.client.post("/api/v1/events", json=payload, headers=self.auth_headers, name="/api/v1/events")
+        self.client.post("/api/v1/events", json=payload, headers=self.ingest_headers, name="/api/v1/events")
 
         # After turn 1 challenge, emit an authenticated workflow verification event (never spoofed metadata)
         if self.seq == 1 and not self.verified:
@@ -85,7 +87,7 @@ class VoiceGuardUser(HttpUser):
             self.client.post(
                 "/api/v1/events",
                 json=payload,
-                headers=self.auth_headers,
+                headers=self.ingest_headers,
                 name="/api/v1/events [duplicate]",
             )
 

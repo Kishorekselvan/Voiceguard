@@ -2,10 +2,10 @@
 
 ## 1. Authentication & Credential Separation (`src/voiceguard/api/auth.py`, `src/voiceguard/config.py`)
 - **Strict Three-Role Token Separation**:
-  - `API_INGEST_TOKEN`: Authorized only for `POST /api/v1/events` and `POST /api/v1/events/batch`.
+  - `API_INGEST_TOKEN`: Exclusively authorized for `POST /api/v1/events` and `POST /api/v1/events/batch` (`require_ingest_auth` rejects both `API_REVIEWER_TOKEN` and `API_WORKFLOW_TOKEN` with `403 Forbidden`).
   - `API_WORKFLOW_TOKEN`: Exclusively authorized for `POST /api/v1/calls/{call_id}/workflow-events` (`require_workflow_auth` rejects both `API_INGEST_TOKEN` and `API_REVIEWER_TOKEN` with `403 Forbidden`).
-  - `API_REVIEWER_TOKEN`: Authorized for reviewer/admin endpoints (`/calls/*`, `/violations`, `/policies`, `/metrics`, `/reviews/resolve`, `/admin/outbox/recover`) and rejected on workflow-event assertions.
-  - Workflow `actor_id` and `provenance` are bound server-side to the authenticated role (`workflow:<actor_id>`, `authenticated:workflow`).
+  - `API_REVIEWER_TOKEN`: Authorized exclusively for reviewer/admin endpoints (`/calls/*`, `/violations`, `/policies`, `/metrics`, `/reviews/resolve`, `/admin/outbox/recover`) and requires explicit `violation_id` or `violation_ids` selection for review resolution.
+  - Workflow `actor_id` and `provenance` are bound server-side to the authenticated role (`workflow:<actor_id>`, `authenticated:workflow`), and historical non-`workflow` (`reviewer`) workflow records are classified as untrusted (`UNTRUSTED_LEGACY_ROLE`) for P03, P07, and agent transfers.
 - **Production Startup Guard (`validate_runtime_config`)**:
   - Enforces `AUTH_ENABLED=true`, non-placeholder tokens (>= 16 chars), **pairwise uniqueness** across `API_INGEST_TOKEN`, `API_REVIEWER_TOKEN`, and `API_WORKFLOW_TOKEN`, non-default DB credentials, and `REDIS_ENABLED=true` + `RATE_LIMIT_FAIL_CLOSED=true` when rate limiting is enabled.
 

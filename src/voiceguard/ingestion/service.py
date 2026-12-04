@@ -119,7 +119,7 @@ def resolve_active_authorized_agent(session: Session, call: Call) -> str:
         .where(
             WorkflowEvent.call_id == call.call_id,
             WorkflowEvent.event_type == WorkflowEventType.AGENT_TRANSFER.value,
-            WorkflowEvent.actor_role.in_(("workflow", "reviewer")),
+            WorkflowEvent.actor_role == "workflow",
         )
         .order_by(WorkflowEvent.occurred_at.desc(), WorkflowEvent.workflow_event_id.desc())
         .limit(1)
@@ -631,31 +631,50 @@ def resolve_call_reviews(
     resolution: ReviewResolutionIn,
     actor_id: str = "reviewer",
 ) -> dict[str, object]:
-    """Explicitly resolve targeted (or all pending) NEEDS_REVIEW / INCONCLUSIVE findings."""
+    """Explicitly resolve targeted NEEDS_REVIEW / INCONCLUSIVE findings with immutable audit actions."""
     call = session.get(Call, call_id)
     if call is None:
         raise CallNotFoundError(f"Call '{call_id}' not found")
 
-    target_ids: list[str] = []
-    if resolution.violation_id:
-        target_ids.append(resolution.violation_id)
-    if resolution.violation_ids:
-        target_ids.extend(resolution.violation_ids)
-    target_ids = list(dict.fromkeys(target_ids))
+    if resolution.violation_id is not None and resolution.violation_ids is not None:
+        raise InvalidWorkflowTransitionError("Specify either violation_id or violation_ids, not both")
 
-    stmt = select(Violation).where(
-        Violation.call_id == call_id,
-        Violation.status.in_([ViolationStatus.NEEDS_REVIEW.value, ViolationStatus.INCONCLUSIVE.value]),
+    if resolution.violation_id is not None:
+        target_ids = [resolution.violation_id.strip()]
+    elif resolution.violation_ids is not None:
+        target_ids = [vid.strip() for vid in resolution.violation_ids]
+    else:
+        raise InvalidWorkflowTransitionError("Explicit violation_id or violation_ids selection is required")
+
+    if not target_ids or any(not vid for vid in target_ids) or len(target_ids) != len(set(target_ids)):
+        raise InvalidWorkflowTransitionError("Explicit non-empty, unique violation_id(s) required")
+
+    violations = (
+        session.execute(
+            select(Violation).where(
+                Violation.call_id == call_id,
+                Violation.violation_id.in_(target_ids),
+            )
+        )
+        .scalars()
+        .all()
     )
-    if target_ids:
-        stmt = stmt.where(Violation.violation_id.in_(target_ids))
-
-    violations = session.execute(stmt).scalars().all()
-    if target_ids and len(violations) != len(target_ids):
+    if len(violations) != len(target_ids):
         found_ids = {v.violation_id for v in violations}
         missing_ids = [vid for vid in target_ids if vid not in found_ids]
         raise InvalidWorkflowTransitionError(
-            f"Requested violation_id(s) not found or not pending review on call '{call_id}': {missing_ids}"
+            f"Requested violation_id(s) do not belong to call '{call_id}': {missing_ids}"
+        )
+
+    non_resolvable = [
+        v.violation_id
+        for v in violations
+        if v.status not in (ViolationStatus.NEEDS_REVIEW.value, ViolationStatus.INCONCLUSIVE.value)
+    ]
+    if non_resolvable:
+        raise InvalidWorkflowTransitionError(
+            f"Requested violation_id(s) are not in a resolvable state "
+            f"(NEEDS_REVIEW/INCONCLUSIVE): {non_resolvable}"
         )
 
     now = datetime.now(UTC)

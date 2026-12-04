@@ -24,15 +24,15 @@ def _matches_token(candidate: str, expected: str | None) -> bool:
 
 
 def require_ingest_auth(request: Request) -> str:
-    """Allow ingestion role (ingest token) or reviewer role (reviewer token)."""
+    """Require dedicated ingestion credentials (API_INGEST_TOKEN) for transcript ingestion."""
     settings = request.app.state.settings
     if not settings.auth_enabled:
         return "auth_disabled"
 
-    if not settings.api_ingest_token and not settings.api_reviewer_token:
+    if not settings.api_ingest_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication is enabled but API tokens are not configured.",
+            detail="Authentication is enabled but ingestion API token is not configured.",
         )
 
     token = _extract_token(request)
@@ -42,10 +42,18 @@ def require_ingest_auth(request: Request) -> str:
             detail="Missing API credentials (use Authorization: Bearer or X-API-Key).",
         )
 
-    if _matches_token(token, settings.api_reviewer_token):
-        return "reviewer"
     if _matches_token(token, settings.api_ingest_token):
         return "ingest"
+    if _matches_token(token, settings.api_reviewer_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Dedicated ingestion credentials required; reviewer tokens cannot submit transcript events.",
+        )
+    if _matches_token(token, settings.api_workflow_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Dedicated ingestion credentials required; workflow tokens cannot submit transcript events.",
+        )
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
