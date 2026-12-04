@@ -35,4 +35,4 @@ python -m benchmarks.run --profile fault-recovery
 
 ## 3. Reports & Hardware Requirements
 
-Reports are written to `benchmarks/reports/raw/benchmark_<id>.json`, `benchmarks/reports/latest_benchmark.json`, `benchmarks/reports/latest_benchmark.md`, and `benchmarks/reports/capacity_analysis.md`. Full AI-enabled load tests (`hybrid`, `116+ ev/s`) require >4 GB Docker VM RAM (or GPU-accelerated Ollama); a 2 GB Docker VM is sufficient only for deterministic smoke and fault-recovery runs.
+Reports are written to `benchmarks/reports/raw/benchmark_<id>.json`, `benchmarks/reports/latest_benchmark.json`, `benchmarks/reports/latest_benchmark.md`, and `benchmarks/reports/capacity_analysis.md`. Evaluator cold/warm runs (`make run` / `scripts/run_eval.sh`) use Groq Cloud API (`openai/gpt-oss-20b` + `openai/gpt-oss-safeguard-20b` [Preview]) and are subject to Groq plan RPM/TPM quotas.

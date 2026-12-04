@@ -1,0 +1,2 @@
+-r runtime.in
+pyarrow==26.0.1

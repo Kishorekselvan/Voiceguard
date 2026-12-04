@@ -153,6 +153,16 @@ class FasterWhisperSTTService:
 
         try:
             model = self._get_model()
+        except ImportError as exc:
+            logger.warning("STT dependencies missing", extra={"extra_data": {"error": str(exc)}})
+            return TranscriptionResult(
+                transcript="",
+                segments=[],
+                language=None,
+                model=self.settings.stt_model,
+                status="unavailable",
+                error="STT dependencies (faster-whisper) are not installed in this runtime image.",
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("STT model unavailable", extra={"extra_data": {"error": str(exc)}})
             return TranscriptionResult(

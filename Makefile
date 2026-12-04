@@ -1,24 +1,20 @@
-.PHONY: lint test test-all up down demo benchmark
+.PHONY: run run-ai test lint down
 
-PYTHON := .venv/Scripts/python
+SHELL := bash
 
-lint:
-	$(PYTHON) -m ruff check src tests datasets scripts benchmarks
+run:
+	bash scripts/run_eval.sh
+
+run-ai:
+	AI_PROVIDER=groq AI_ENABLED=true AI_REQUIRED=true GROQ_GUARD_ENABLED=true docker compose up --build -d --wait
 
 test:
-	$(PYTHON) -m pytest -m "not integration" -v
+	docker build -f Dockerfile.dev -t voiceguard:dev .
+	docker run --rm --network none voiceguard:dev pytest -m "not integration" -q
 
-test-all:
-	$(PYTHON) -m pytest -v
-
-up:
-	docker compose up --build -d
+lint:
+	docker build -f Dockerfile.dev -t voiceguard:dev .
+	docker run --rm --network none voiceguard:dev ruff check src tests scripts benchmarks
 
 down:
-	docker compose down -v
-
-demo:
-	docker compose up --build --abort-on-container-exit --exit-code-from demo
-
-benchmark:
-	$(PYTHON) scripts/run_benchmark.py
+	docker compose down --remove-orphans

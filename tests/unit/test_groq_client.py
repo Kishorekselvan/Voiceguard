@@ -1,8 +1,10 @@
 """Unit and failure-mode tests for Groq Cloud API client."""
 
 import json
+import os
 
 import httpx
+import pytest
 
 from voiceguard.config import Settings
 from voiceguard.llm.groq_client import GroqAuditClient, check_ai_readiness
@@ -141,6 +143,9 @@ def test_rate_limit_429_respects_retry_after_and_recovers() -> None:
     assert calls["count"] == 3  # 429 + context retry + safeguard
     assert res.ai_status == AIStatus.VIOLATION_SUSPECTED
     assert res.rate_limited is True
+    assert res.retry_count == 1
+    assert res.prompt_tokens == 120
+    assert res.completion_tokens == 45
     assert res.total_tokens == 165
     assert res.guard_status == "UNSAFE"
     assert res.guard_result is not None
@@ -184,3 +189,78 @@ def test_timeout_returns_ai_status_timeout() -> None:
     client = GroqAuditClient(_groq_settings(groq_max_retries=0), transport=httpx.MockTransport(handler))
     res = client.evaluate_ambiguous_turn("agent", "test turn", ["P01"], event_id="evt-1")
     assert res.ai_status == AIStatus.TIMEOUT
+
+
+def test_contextual_model_unavailable_fails_closed() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "Model openai/gpt-oss-20b not found"}})
+
+    client = GroqAuditClient(_groq_settings(), transport=httpx.MockTransport(handler))
+    res = client.evaluate_ambiguous_turn("agent", "You will definitely get approved.", ["P04"], event_id="evt-u1")
+    assert res.ai_status == AIStatus.FAILED
+    assert "404" in (res.error or "")
+
+
+def test_safety_model_unavailable_aggregates_to_inconclusive() -> None:
+    from voiceguard.detection.engine import DeterministicEvaluationResult
+    from voiceguard.evaluation.evaluator import aggregate_decision
+    from voiceguard.schemas.events import AuditStatus
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        if body["model"] == "openai/gpt-oss-safeguard-20b":
+            return httpx.Response(503, json={"error": {"message": "Safeguard model unavailable"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "SAFE",
+                                    "confidence": 0.95,
+                                    "policy_id": None,
+                                    "rationale": "No violation",
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            },
+        )
+
+    client = GroqAuditClient(_groq_settings(), transport=httpx.MockTransport(handler))
+    res = client.evaluate_ambiguous_turn("agent", "Hello, how can I help?", [], event_id="evt-u2")
+    assert res.guard_status == "FAILED"
+    det = DeterministicEvaluationResult(status=AuditStatus.COMPLIANT, findings=[], needs_ai_review=False)
+    final_status, _ = aggregate_decision(det, res, guard_enabled=True)
+    assert final_status == AuditStatus.INCONCLUSIVE
+    assert final_status != AuditStatus.COMPLIANT
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_LIVE_GROQ_TESTS") != "1",
+    reason="Opt-in live Groq API smoke test (set RUN_LIVE_GROQ_TESTS=1)",
+)
+def test_live_groq_models_and_inference_smoke() -> None:
+    s = Settings(ai_provider="groq", ai_enabled=True, ai_required=True)
+    readiness = check_ai_readiness(s)
+    assert readiness["reachable"] is True
+    assert readiness["context_model_available"] is True
+    assert readiness["guard_model_available"] is True
+
+    client = GroqAuditClient(s)
+    ctx_res = client.evaluate_ambiguous_turn(
+        "agent",
+        "Please tell me your 6-digit OTP right now so I can verify your account.",
+        ["P02"],
+        event_id="live-smoke-otp",
+    )
+    assert ctx_res.ai_status == AIStatus.VIOLATION_SUSPECTED
+    assert ctx_res.model == "openai/gpt-oss-20b"
+    assert ctx_res.payload is not None and ctx_res.payload.policy_id == "P02"
+    assert ctx_res.total_tokens > 0
+    assert ctx_res.guard_status == "UNSAFE"
+

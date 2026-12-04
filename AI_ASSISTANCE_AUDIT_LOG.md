@@ -44,3 +44,14 @@ This log records actual AI coding assistance used during the development and rem
 2. **Benchmark Rate-Limit Exhaustion & Burst Drain Timeout**:
    - **Discovery**: Running `scripts/run_benchmark.py --profile all` with strict threshold enforcement surfaced `429` rate-limit failures in `stage2_sustained` (default `1200` req/min) and a `20s` drain timeout cutting off `stage3_burst` at `98.87%` audited while `11` events were still draining (`e2e_audit_p99_ms ~19.7s`).
    - **Fix & Verification**: Configured `RATE_LIMIT_REQUESTS_PER_MINUTE=${RATE_LIMIT_REQUESTS_PER_MINUTE:-20000}` in local `docker-compose.yml` (keeping strict defaults in `docker-compose.prod.yml`) and increased `drain_deadline` to `60.0s` in `scripts/run_benchmark.py`. Re-ran `--profile all`: all 3 stages passed with `0.0%` HTTP failures, `100.0%` audited, `0` DLQ, `0` lag, and exit code `0`.
+
+## 5. Genuine Defects Uncovered During Groq Migration & Three-Minute Evaluator Hardening
+1. **`gpt-oss-safeguard-20b` Reasoning Token Exhaustion**:
+   - **Discovery**: Live Groq testing with `max_completion_tokens=256` returned empty `message.content` (`Unrecognized guard output`) despite consuming `483` tokens because `openai/gpt-oss-safeguard-20b` spent the budget on internal reasoning.
+   - **Fix & Verification**: Increased `groq_max_completion_tokens` and `groq_guard_max_completion_tokens` to `1024` in `src/voiceguard/config.py`, after which live Safeguard classification succeeded (`UNSAFE` on OTP solicitation, `SAFE` on benign greeting).
+2. **`AI_REQUIRED=true` Bypassing `AI_ENABLED=false` & Demo Redaction Mismatch**:
+   - **Discovery**: `evaluator.py`, `evaluation_runner.py`, and `groq_client.py` used `ai_required or ai_enabled`, allowing `AI_REQUIRED=true` to trigger AI when `AI_ENABLED=false`. Separately, `run_demo.py` failed on `[REDACTED_CARD]` because it compared against unmasked transcript slices.
+   - **Fix & Verification**: Made `AI_ENABLED` the strict master switch, normalized `run_demo.py` evidence checks via `redact_sensitive_text()`, and verified via `tests/unit/test_phase1_ai_config_and_demo.py` and `bash scripts/run_eval.sh` (exit `0`).
+3. **`fastapi==0.165.1` + `opentelemetry-api==1.46.0` `TestClient` `TypeError` in Fresh Lockfile**:
+   - **Discovery**: Running `pytest` inside `voiceguard:dev` failed with `TypeError: get_logger() takes 1 positional argument` because `uv pip compile` resolved `opentelemetry-api==1.46.0`.
+   - **Fix & Verification**: Pinned `opentelemetry-api==1.45.3` in `requirements/runtime.in` and recompiled hashed lockfiles; containerized offline `pytest -m "not integration"` passed (`99 passed`).

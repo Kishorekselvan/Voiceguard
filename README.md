@@ -57,8 +57,24 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 
 ---
 
-- **Deterministic Stack**: `docker compose up --build` (set `AI_ENABLED=false`, `AI_REQUIRED=false` for deterministic-only mode)
-- **Full AI Stack (Groq Cloud API)**: `docker compose up --build` (set `GROQ_API_KEY` in `.env`)
+## Quick Start (One-Command Evaluator Execution)
+
+### Preconditions
+- **Docker** (Docker Engine / Docker Desktop with BuildKit)
+- **Internet access** (for Groq Cloud API calls)
+- **`GROQ_API_KEY`** set in your shell or `.env` (see `.env.example`; never commit `.env`)
+- **Available Groq model quotas** for `openai/gpt-oss-20b` and `openai/gpt-oss-safeguard-20b` (**Preview**)
+
+```bash
+make run
+```
+*(Or on Windows without `make`: `bash scripts/run_eval.sh`)*
+
+### Development & Testing Commands
+- **Full AI Stack**: `make run-ai` (`docker compose up --build -d --wait` with `GROQ_API_KEY` in `.env`)
+- **Containerized Unit & Invariant Tests (offline)**: `make test`
+- **Containerized Lint**: `make lint`
+- **Stop Stack (preserving DB volumes)**: `make down`
 - **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [GROQ_SETUP.md](GROQ_SETUP.md) | [BENCHMARKS.md](BENCHMARKS.md)
 
 ### Benchmarking (Run-ID Isolated)

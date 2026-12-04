@@ -61,8 +61,8 @@ class Settings(BaseSettings):
 
     # Mandatory Contextual AI / Groq Cloud API
     ai_provider: str = "groq"
-    ai_required: bool = True
-    ai_enabled: bool = True
+    ai_required: bool = False
+    ai_enabled: bool = False
     guard_required_for_safety: bool = True
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
@@ -148,7 +148,7 @@ def validate_runtime_config(settings: Settings) -> None:
     if settings.redis_required and not settings.redis_enabled:
         raise ValueError("Production configuration has REDIS_REQUIRED=true but REDIS_ENABLED=false.")
 
-    if (settings.ai_enabled or settings.ai_required) and settings.ai_provider.lower() == "groq":
+    if settings.ai_enabled and settings.ai_provider.lower() == "groq":
         if not settings.groq_api_key or not settings.groq_api_key.strip():
             raise ValueError("Production configuration requires GROQ_API_KEY when Groq AI is enabled.")
 
@@ -159,6 +159,18 @@ def validate_runtime_config(settings: Settings) -> None:
             "Production configuration with rate limiting requires "
             "REDIS_ENABLED=true and RATE_LIMIT_FAIL_CLOSED=true."
         )
+
+
+def validate_evaluator_preflight(settings: Settings) -> None:
+    """Validate that mandatory live Groq evaluation prerequisites are explicitly enabled and configured."""
+    if not settings.ai_enabled:
+        raise ValueError("Evaluator preflight failed: AI_ENABLED must be true.")
+    if not settings.ai_required:
+        raise ValueError("Evaluator preflight failed: AI_REQUIRED must be true.")
+    if settings.ai_provider.lower() != "groq":
+        raise ValueError(f"Evaluator preflight failed: AI_PROVIDER must be 'groq', got {settings.ai_provider!r}.")
+    if not (settings.groq_api_key or "").strip():
+        raise ValueError("Evaluator preflight failed: GROQ_API_KEY is not configured.")
 
 
 @lru_cache(maxsize=1)

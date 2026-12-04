@@ -9,6 +9,8 @@ from typing import Any
 
 import httpx
 
+from voiceguard.observability.logging import redact_sensitive_text
+
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 SAMPLES_PATH = Path(os.getenv("DEMO_SAMPLES_PATH", "data/samples/synthetic_conversations.json"))
 INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
@@ -31,6 +33,12 @@ def wait_for_ready(client: httpx.Client, timeout_seconds: float = 60.0) -> None:
 def validate_demo_results(
     scenarios: list[dict[str, Any]],
     completed: dict[str, dict[str, Any]],
+    *,
+    require_live_ai: bool = False,
+    monitoring_ai: dict[str, Any] | None = None,
+    ai_reviews: list[dict[str, Any]] | None = None,
+    expected_context_model: str = "openai/gpt-oss-20b",
+    expected_guard_model: str = "openai/gpt-oss-safeguard-20b",
 ) -> list[str]:
     """Validate actual audit outputs against expected statuses, policies, evidence, and invariants."""
     failures: list[str] = []
@@ -86,11 +94,14 @@ def validate_demo_results(
             start_off, end_off = int(v["start_offset"]), int(v["end_offset"])
             if start_off < 0 or end_off <= start_off or end_off > len(src_ev["text"]):
                 failures.append(f"[{scenario_name}] Invalid evidence offsets [{start_off}:{end_off}].")
-            elif src_ev["text"][start_off:end_off] != v["evidence_text"]:
-                failures.append(
-                    f"[{scenario_name}] Evidence mismatch: slice={src_ev['text'][start_off:end_off]!r} "
-                    f"!= evidence={v['evidence_text']!r}"
-                )
+            else:
+                raw_slice = src_ev["text"][start_off:end_off]
+                normalized_slice = redact_sensitive_text(raw_slice)
+                if v["evidence_text"] not in (raw_slice, normalized_slice):
+                    failures.append(
+                        f"[{scenario_name}] Evidence mismatch: slice={raw_slice!r} "
+                        f"(normalized={normalized_slice!r}) != evidence={v['evidence_text']!r}"
+                    )
 
         # 5. No unexpected CRITICAL findings on COMPLIANT or NEEDS_REVIEW scenarios
         if sc["expected_call_status"] in ("COMPLIANT", "NEEDS_REVIEW"):
@@ -103,6 +114,8 @@ def validate_demo_results(
 
         # 6. Expected violation assertions
         for exp in sc.get("expected_violations", []):
+            exp_sub = exp["evidence_substring"].lower()
+            redacted_exp_sub = redact_sensitive_text(exp["evidence_substring"]).lower()
             matched = [
                 v
                 for v in violations
@@ -110,7 +123,10 @@ def validate_demo_results(
                 and v["severity"] == exp["severity"]
                 and v["status"] == exp["status"]
                 and v["speaker"] == exp["speaker"]
-                and exp["evidence_substring"].lower() in v["evidence_text"].lower()
+                and (
+                    exp_sub in v["evidence_text"].lower()
+                    or redacted_exp_sub in v["evidence_text"].lower()
+                )
             ]
             if not matched:
                 failures.append(
@@ -119,6 +135,55 @@ def validate_demo_results(
 
         if sc["expected_call_status"] == "COMPLIANT" and violations:
             failures.append(f"[{scenario_name}] Expected zero violations for COMPLIANT call, got {violations}")
+
+    if require_live_ai:
+        if not monitoring_ai:
+            failures.append("[LIVE_AI] Missing /api/v1/monitoring/ai status payload.")
+        else:
+            if monitoring_ai.get("provider") != "groq":
+                failures.append(f"[LIVE_AI] Expected provider='groq', got {monitoring_ai.get('provider')!r}.")
+            if not monitoring_ai.get("reachable") or not monitoring_ai.get("api_key_configured"):
+                failures.append(f"[LIVE_AI] Groq provider not reachable/configured: {monitoring_ai}")
+            if monitoring_ai.get("context_model") != expected_context_model:
+                failures.append(
+                    f"[LIVE_AI] Expected context_model={expected_context_model!r}, "
+                    f"got {monitoring_ai.get('context_model')!r}."
+                )
+            if monitoring_ai.get("guard_model") != expected_guard_model:
+                failures.append(
+                    f"[LIVE_AI] Expected guard_model={expected_guard_model!r}, "
+                    f"got {monitoring_ai.get('guard_model')!r}."
+                )
+            if not monitoring_ai.get("context_model_available") or not monitoring_ai.get("guard_model_available"):
+                failures.append("[LIVE_AI] Configured Groq contextual or safety model not available.")
+
+        all_runs = [run for detail in completed.values() for run in detail.get("audit_runs", [])]
+        live_context_runs = [
+            r
+            for r in all_runs
+            if r.get("ai_model") == expected_context_model
+            and r.get("ai_status") in ("VIOLATION_SUSPECTED", "NEEDS_REVIEW", "SAFE")
+            and "replay" not in str(r.get("ai_model", "")).lower()
+            and "mock" not in str(r.get("ai_model", "")).lower()
+        ]
+        if not live_context_runs:
+            failures.append(
+                f"[LIVE_AI] No live contextual inference completed with model={expected_context_model!r}."
+            )
+        live_guard_runs = [r for r in all_runs if r.get("ai_guard_status") in ("SAFE", "UNSAFE")]
+        if not live_guard_runs:
+            failures.append("[LIVE_AI] No live safety classification completed (SAFE/UNSAFE).")
+        if ai_reviews:
+            for rev in ai_reviews:
+                if rev.get("status") != "COMPLETED":
+                    failures.append(
+                        f"[LIVE_AI] AIReviewTask {rev.get('ai_task_id')} "
+                        f"status={rev.get('status')!r} != 'COMPLETED'."
+                    )
+                if rev.get("model_name") != expected_context_model:
+                    failures.append(
+                        f"[LIVE_AI] AIReviewTask {rev.get('ai_task_id')} model={rev.get('model_name')!r}."
+                    )
 
     return failures
 
@@ -212,8 +277,39 @@ def main() -> int:
                     f"  - [{v['severity']}] {v['policy_id']} ({v['rule_id']}) status={v['status']} "
                     f"offsets=[{v['start_offset']}:{v['end_offset']}] evidence={v['evidence_text']!r}"
                 )
+            for ar in detail.get("audit_runs", []):
+                if ar.get("ai_model"):
+                    print(
+                        f"  [AI_AUDIT] event={ar['event_id']} model={ar['ai_model']} "
+                        f"ai_status={ar['ai_status']} guard_status={ar.get('ai_guard_status')} "
+                        f"latency_ms={ar.get('latency_ms')}"
+                    )
 
-        failures = validate_demo_results(scenarios, completed)
+        require_live_ai = os.getenv("DEMO_REQUIRE_LIVE_AI", "true").strip().lower() in ("1", "true", "yes")
+        expected_ctx_model = os.getenv("GROQ_CONTEXT_MODEL", "openai/gpt-oss-20b")
+        expected_guard_model = os.getenv("GROQ_GUARD_MODEL", "openai/gpt-oss-safeguard-20b")
+        monitoring_ai = None
+        ai_reviews = None
+        if require_live_ai:
+            if not ready_info.get("ai_enabled"):
+                print("[ERROR] DEMO_REQUIRE_LIVE_AI=true but API reported ai_enabled=false.")
+                return 1
+            mon_resp = client.get("/api/v1/monitoring/ai")
+            mon_resp.raise_for_status()
+            monitoring_ai = mon_resp.json()
+            rev_resp = client.get("/api/v1/ai-reviews?limit=100&offset=0")
+            if rev_resp.status_code == 200:
+                ai_reviews = rev_resp.json()
+
+        failures = validate_demo_results(
+            scenarios,
+            completed,
+            require_live_ai=require_live_ai,
+            monitoring_ai=monitoring_ai,
+            ai_reviews=ai_reviews,
+            expected_context_model=expected_ctx_model,
+            expected_guard_model=expected_guard_model,
+        )
         metrics = client.get("/api/v1/metrics").json()
         print("\n" + "-" * 72)
         print("PIPELINE METRICS")

@@ -1,39 +1,35 @@
-# VoiceGuard Technical Submission Summary
+# VoiceGuard Technical Submission
 
-VoiceGuard is an event-driven compliance and safety auditing platform for autonomous voice agents, combining deterministic policy rules (`P01`–`P07`, bundle `2026.12.04-v4`, `approved_by_yubi: false`), mandatory contextual LLM reasoning (`llama3.2:3b`), independent safety classification (`llama-guard3:1b`), local `faster-whisper` STT, and offline dataset evaluation.
+- **Repository**: https://github.com/Kishorekselvan/Voiceguard
+- **Branch / Base SHA**: `feat/voiceguard-evaluator-optimization` (from `90f6b75925ba38307686ce956cabb073d127e74a`)
 
-## 1. Architecture & System Invariants
-- **Transactional Outbox & Idempotency**: `POST /api/v1/events` computes SHA-256 `payload_hash`, serializes first-time `calls` via `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE`, and atomically commits `calls`, `transcript_events`, and `outbox_events`. Identical retries return `202` (`duplicate=true`); conflicts return `409`.
-- **Poison-Safe Workers & Stale Guards**: `outbox_publisher.py` claims rows with UUID `lease_token`s. `worker.py` and `ai_worker.py` consume Kafka manually (`enable.auto.commit=false`) and use three-phase evaluation (no DB locks across Ollama calls) guarded by `Call.audit_generation`.
-- **Fail-Closed Mandatory AI**: `AI_REQUIRED=true` and `GUARD_REQUIRED_FOR_SAFETY=true` ensure Ollama timeouts, errors, or truncated contexts resolve to `INCONCLUSIVE`, never `COMPLIANT`.
+## 1. Problem Definition
+Autonomous voice agents handling regulated financial workflows risk exposing sensitive customer data (`P01`), soliciting OTPs/credentials (`P02`), bypassing identity verification (`P03`), making unauthorized guarantees (`P04`), coercing callers (`P05`), misrepresenting terms (`P06`), or refusing escalation (`P07`). Manual QA cannot audit 100% of calls, while naive LLM-only checks fail open on outages or hallucinate evidence. All seven policies (`P01`–`P07`, bundle `2026.12.04-v4`, `approved_by_yubi: false`) are prototype assumptions, not confirmed Yubi internal policies.
 
-## 2. Security & Reliability Controls
-- Constant-time role tokens (`API_INGEST_TOKEN`, `API_WORKFLOW_TOKEN`, `API_REVIEWER_TOKEN`) separate transcript ingestion from trusted workflow events (`VERIFICATION_*`, `HANDOVER_*`, `AGENT_TRANSFER`).
-- Logs and reviewer dashboard APIs redact PAN, OTP, email, and phone PII; `context_builder.py` filters prompt-injection directives and excludes future turns.
-- Production mode (`docker-compose.prod.yml`) blocks placeholder tokens and enforces non-root execution and localhost-only bindings.
+## 2. Solution Approach with Use Case
+VoiceGuard provides an event-driven hybrid compliance platform for lending/collections voice agents. Every transcript turn passes deterministic rules first, escalating ambiguous turns to **Groq Cloud API** (`https://api.groq.com/openai/v1`) using `openai/gpt-oss-20b` for contextual compliance reasoning and `openai/gpt-oss-safeguard-20b` (**Preview**) for independent safety classification. One-command evaluator execution (`make run`) validates credentials, boots PostgreSQL, Kafka, API, workers, and live Groq inference, and asserts persisted outcomes.
 
-## 3. Policy Engine, Hybrid AI & STT
-- `engine.py` enforces Luhn mod-10 card detection (`P01`), OTP/credential rules (`P02`), `VerificationContext` expiry/generation (`P03`), clause-scoped safe context (`P04`, `P06`), safety rules (`P05`), and `EscalationState` (`P07`).
-- `FasterWhisperSTTService` (`POST /api/v1/transcribe`) supports `.wav`/`.mp3`/`.m4a`/`.ogg`/`.flac` with size/duration bounds, temp cleanup, and explicit `"unknown"` speaker attribution.
+## 3. User Interface Design
+The `frontend/` React 18 + TypeScript reviewer dashboard displays pipeline health, AI queue depth, Groq provider status (`GET /api/v1/monitoring/ai`), paginated call lists, and masked turn-by-turn audit timelines (`GET /api/v1/calls/{call_id}/audit`) where card numbers, OTPs, emails, and phones are redacted while preserving exact character offsets. Reviewers resolve `NEEDS_REVIEW` findings via `POST /api/v1/calls/{call_id}/reviews/resolve`.
 
-## 4. Offline Dataset Evaluation
-- `OfflineEvaluationRunner` (`scripts/evaluate_datasets.py`) evaluates `insure_dial` (Parquet), `icfd_31k` (`.jsonl.zst` + Parquet chunks), and `nemotron_audio_safety` (CSV + WAV/STT) without touching production Kafka or DB tables, reporting unsupported labels separately.
+## 4. System Architecture and Technical Approach
+- **Durable Intake & Outbox**: FastAPI (`POST /api/v1/events`) validates payloads, computes SHA-256 `payload_hash`, serializes first-time `calls` (`ON CONFLICT DO NOTHING` + `FOR UPDATE`), and atomically writes `transcript_events` and `outbox_events`. Leased `outbox_publisher.py` publishes to `apache/kafka-native:3.9.0`.
+- **Three-Phase Workers**: `worker.py` and `ai_worker.py` execute deterministic `P01`–`P07` rules (`engine.py`), release DB locks, call Groq (`GroqAuditClient` with separate per-model `BoundedSemaphore`s, `429` `Retry-After` backoff, and token/latency telemetry), and commit results under a `Call.audit_generation` optimistic barrier.
+- **Supply Chain & Packaging**: Multi-stage `Dockerfile` pins `python:3.14-slim` by digest, installs `requirements/runtime.lock` via `pip install --require-hashes` (no `apt-get` or Ollama/Llama weights), runs as non-root `voiceguard`, and isolates optional STT (`faster-whisper`, returning HTTP `503` when absent).
 
-## 5. Empirical Benchmarks & Scalability Analysis
-Benchmarked on a single-node Windows 11 laptop (16 logical CPUs, 16 GB host RAM, 1.915 GiB Docker Linux VM) using run-ID-isolated (`benchmark_run_id`) Locust + PostgreSQL + Kafka lag + `docker stats` collectors:
-- **`smoke` (10 users, 15s, deterministic)**: `508/508` (`100.0%`) audited, `0` DLQ, `0` duplicates, `0` lag after drain (peak lag `178`). Window throughput: `31.93` offered ev/s, `18.58` completed-in-window ev/s, `21.2` E2E audited ev/s (`23.97s` total). API P50/P95/P99 = `57/230/280 ms`; Worker P50/P95/P99 = `16.36/41.24/80.76 ms`; E2E P50/P95/P99 = `6,782/7,676/7,818 ms`.
-- **`fault-recovery` (isolated)**: Duplicate delivery (`202` + `202` `duplicate_flagged=true`, `NON_COMPLIANT`, `0` duplicates) and out-of-order (`seq 2` before `seq 1`, `3/3` processed, `1` ordering wait, `COMPLIANT`) passed.
-- **Shortened `sustained` (`116 ev/s` target, 20s, `hybrid`) & `burst` (`1,160 ev/s` target, 15s)**: Under `116 ev/s` hybrid target, actual offered throughput capped at `12.23 ev/s` with `25/304` (`8.22%`) audited in 60s drain (`worker P99 = 44,459.53 ms`, Ollama CPU/RAM at `605–869 MiB / 1.915 GiB`). Under `1,160 ev/s` burst, API reached `25.08 RPS` (`P95 = 3,600 ms`) while `262` events queued behind CPU Ollama inference.
-- **Bottleneck & 100k Calls/Day Path**: Modelled `100,000` calls/day (`~116 ev/s` steady, `~1,160 ev/s` burst) is **not** achieved on a single 1.915 GiB CPU Docker VM. Deterministic rule evaluation (`16.36 ms` P50) is fast; throughput is bounded by CPU-only Ollama inference, single-process Uvicorn intake, and PostgreSQL row locking. Horizontal API + Kafka partition/worker scaling + GPU-backed inference is required.
+## 5. Invariants, Concurrency and Edge Conditions
+- **Fail-Closed AI**: `AI_ENABLED` is the master switch; `AI_REQUIRED=true` cannot activate disabled AI. Timeouts, `401`/`429` exhaustions, invalid JSON, or truncated contexts resolve to `INCONCLUSIVE`, never `COMPLIANT`.
+- **Adversarial & Evidence Guards**: `ContextBuilder` masks PII, strips prompt-injection directives, and excludes future turns. `validate_llm_result` rejects fabricated quotes or unknown policies. `run_demo.py` verifies original offsets against `redact_sensitive_text()` (e.g., `[REDACTED_CARD]`).
+- **Concurrency & Ordering**: Duplicate `event_id` returns `202`; `(call_id, sequence_number)` conflicts return `409`; out-of-order turns wait/retry without advancing `last_processed_sequence`; malformed Kafka payloads route to DLQ.
 
-## 6. Verification Status
-- `ruff check`: `0` errors.
-- Unit & invariant suite: **`88 passed`** (includes offline evaluation, STT, Docker Ollama, and benchmark framework tests).
-- Live PostgreSQL + Kafka integration suite: **`4 passed`**.
+## 6. Empirical Benchmarks and Performance Metrics
+Measured on Windows 11 (`10.0.26300`), 16 logical CPUs, 15.69 GB RAM, Docker `29.10.1`, live Groq free-tier API (`bash scripts/run_eval.sh` / isolated Compose):
+- **3 Cold Runs** (`BUILD_NO_CACHE=1`, target `<= 150s`): **`24s`**, **`21s`**, **`23s`** (all exit `0`; `Build 2–3s`, `Deps 4–6s`, `Migrations 3–5s`, `Services 7s`, `Demo 5s`; combined Groq + audit persistence on `demo-c5-e1`: `1421.9 ms`, `2064.0 ms`, `1734.3 ms`).
+- **5 Warm Runs** (preserved `voiceguard:local` image & warm stack, target `<= 20s`): **`5.21s`** (fresh DB + live Groq `1626.3 ms`), **`2.39s`**, **`2.40s`**, **`2.85s`**, **`2.76s`** (idempotent `duplicate=True` reads; all exit `0`).
+- **Verification**: Containerized offline `make lint` (`All checks passed!`), `make test` (`99 passed`, `1` opt-in live test skipped), `pytest tests/integration` (`4 passed`), and live Groq smoke (`10 passed`).
 
-## 7. Key Tradeoffs & Limitations
-- Async `AIReviewTask` decoupling prevents LLM latency from blocking ingestion, but requires dedicated GPU inference for high-throughput hybrid mode.
-- Without diarization, STT segments use `"unknown"` speaker and require explicit speaker selection when submitting to audit.
+## 7. Trade-Off Analysis and Scalability Limits
+Groq Cloud API eliminates multi-gigabyte local Ollama containers and reduces cold startup from minutes to `21s–24s` and per-turn AI latency from `~32.5s` (CPU Ollama) to `~0.7s–2.0s`. However, free-tier quotas (`openai/gpt-oss-20b`: 30 RPM / 8,000 TPM; `openai/gpt-oss-safeguard-20b`: 3 RPM / 2,000 TPM) cap sustained hybrid throughput, and single-broker Kafka (`RF=1`) / single-instance PostgreSQL remain non-HA.
 
 ## 8. AI Assistance Audit Log
-- AI coding assistants were used to scaffold modules, refactor collectors, generate unit tests, and draft documentation. Every code change, benchmark run, migration, and test result was independently verified via local execution (`pytest`, `ruff`, `docker compose`, `benchmarks.run`).
+Antigravity IDE coding agent assisted with refactoring, test authoring, and documentation; all behavior and timings were verified locally. Genuine defect fixed: live testing revealed `openai/gpt-oss-safeguard-20b` spent `256` `max_completion_tokens` on internal reasoning before emitting JSON `content`, returning empty output (`INCONCLUSIVE`). Increasing `groq_guard_max_completion_tokens` to `1024` resolved it (`UNSAFE`/`SAFE`, `472–812 ms`).

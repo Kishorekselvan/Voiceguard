@@ -78,6 +78,8 @@ class LlamaGuardResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    retry_count: int = 0
+    rate_limit_headers: dict[str, str] = field(default_factory=dict)
 
 
 SafeguardResult = LlamaGuardResult
@@ -99,6 +101,8 @@ class LLMReviewResult:
     completion_tokens: int = 0
     total_tokens: int = 0
     rate_limited: bool = False
+    retry_count: int = 0
+    rate_limit_headers: dict[str, str] = field(default_factory=dict)
 
 
 def _strip_code_fences(raw: str) -> str:
@@ -304,7 +308,7 @@ class GroqAuditClient:
         max_completion_tokens: int,
         semaphore: threading.BoundedSemaphore,
         response_format: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], float, bool]:
+    ) -> tuple[dict[str, Any], float, bool, int, dict[str, str]]:
         """Execute a Groq /chat/completions request with bounded concurrency and Retry-After handling."""
         api_key = (self.settings.groq_api_key or "").strip()
         if not api_key:
@@ -393,7 +397,12 @@ class GroqAuditClient:
 
                     body = resp.json()
                     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                    return body, latency_ms, saw_rate_limit
+                    rl_headers = {
+                        k.lower(): v
+                        for k, v in resp.headers.items()
+                        if k.lower().startswith("x-ratelimit-")
+                    }
+                    return body, latency_ms, saw_rate_limit, attempt - 1, rl_headers
 
                 except (PermissionError, ValueError):
                     raise
@@ -458,7 +467,7 @@ class GroqAuditClient:
         evidence_snippets: list[str] | None = None,
         pre_truncated: bool = False,
     ) -> LLMReviewResult:
-        if not self.settings.ai_enabled and not getattr(self.settings, "ai_required", False):
+        if not self.settings.ai_enabled:
             return LLMReviewResult(
                 ai_status=AIStatus.DISABLED,
                 model=None,
@@ -479,7 +488,7 @@ class GroqAuditClient:
         t0 = time.perf_counter()
 
         try:
-            body, latency_ms, saw_rate_limit = self._chat_completion(
+            body, latency_ms, saw_rate_limit, retry_count, rl_headers = self._chat_completion(
                 model=model_name,
                 system_prompt=(
                     "You are VoiceGuard's contextual compliance reasoning engine. "
@@ -593,6 +602,20 @@ class GroqAuditClient:
         else:
             ai_status = AIStatus.SAFE
 
+        logger.info(
+            "Groq contextual inference completed",
+            extra={
+                "extra_data": {
+                    "model": model_name,
+                    "ai_status": ai_status.value,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "latency_ms": latency_ms,
+                    "retry_count": retry_count,
+                }
+            },
+        )
         return LLMReviewResult(
             ai_status=ai_status,
             model=model_name,
@@ -610,12 +633,21 @@ class GroqAuditClient:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             rate_limited=saw_rate_limit,
+            retry_count=retry_count,
+            rate_limit_headers=rl_headers,
         )
 
     def classify_safety(self, text: str) -> LlamaGuardResult:
         """Independent safety classification via Groq Safeguard (openai/gpt-oss-safeguard-20b [Preview])."""
         model_name = self.settings.groq_guard_model
         t0 = time.perf_counter()
+        if not self.settings.ai_enabled:
+            return LlamaGuardResult(
+                status="FAILED",
+                model_name=model_name,
+                latency_ms=0.0,
+                error="AI inference is disabled (AI_ENABLED=false)",
+            )
         bounded = _PROMPT_INJECTION_MARKERS.sub("[FILTERED_DIRECTIVE]", text[: self.settings.ai_max_input_chars])
 
         system_prompt = (
@@ -631,7 +663,7 @@ class GroqAuditClient:
         user_prompt = f"<transcript_data>\n{bounded}\n</transcript_data>"
 
         try:
-            body, latency_ms, _ = self._chat_completion(
+            body, latency_ms, _, retry_count, rl_headers = self._chat_completion(
                 model=model_name,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
@@ -679,6 +711,8 @@ class GroqAuditClient:
                                 prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens,
                                 total_tokens=total_tokens,
+                                retry_count=retry_count,
+                                rate_limit_headers=rl_headers,
                             )
                 except json.JSONDecodeError:
                     pass

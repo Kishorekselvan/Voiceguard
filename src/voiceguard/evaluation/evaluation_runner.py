@@ -103,7 +103,7 @@ class OfflineEvaluationRunner:
                 policy_versions=self.bundle.version_map(),
             )
 
-        ai_mandatory = bool(getattr(self.settings, "ai_required", False) or self.settings.ai_enabled)
+        ai_mandatory = bool(self.settings.ai_enabled)
         llm_result = LLMReviewResult(
             ai_status=AIStatus.DISABLED,
             model=None,

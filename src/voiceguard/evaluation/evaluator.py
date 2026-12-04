@@ -483,10 +483,10 @@ def process_transcript_event(
         # Commit pinned policy version and RELEASE Call row lock before any external LLM HTTP I/O!
         session.commit()
 
-        # ── PHASE 2: External LLM / Llama Guard inference OUTSIDE any database transaction/lock ──
+        # ── PHASE 2: External LLM / Safeguard inference OUTSIDE any database transaction/lock ──
         llm_result: LLMReviewResult | None = None
         validated_llm_span: tuple[int, int, str] | None = None
-        ai_mandatory = bool(getattr(settings, "ai_required", False) or settings.ai_enabled)
+        ai_mandatory = bool(settings.ai_enabled)
         built_ctx = build_conversation_context(
             call_id=current_turn.call_id,
             current_turn=current_turn,
@@ -851,7 +851,7 @@ def evaluate_call_completion(
             "duplicate": True,
         }
 
-    ai_mandatory = bool(getattr(settings, "ai_required", False) or settings.ai_enabled)
+    ai_mandatory = bool(settings.ai_enabled)
     task = AIReviewTask(
         idempotency_key=idem_key,
         call_id=call_id,

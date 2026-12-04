@@ -21,6 +21,7 @@ def settings() -> Settings:
         database_url="sqlite+pysqlite:///:memory:",
         kafka_enabled=False,
         ai_enabled=False,
+        ai_required=False,
         redis_enabled=False,
         policy_file_path=str(POLICY_PATH),
         ordering_retry_delay_ms=0,
