@@ -1,12 +1,12 @@
-Branch: feat/voiceguard-evaluator-optimization
-Commit: 53a46cc158cc01a39465afc92b10194e196e8cde
+Branch: main
+Commit: 3ebd35095cde401ddb9b684313307227134c9e79
 AI Mode: Hosted Cloudflare AI Proxy (AI_PROVIDER=openai_compatible, AI_REQUIRED=false; optional local Ollama under profile ai)
-Tests: 136 passed, 1 skipped (unit+invariants offline); 4 passed (integration) | Cold Run: 21s (proxy up), 19s (proxy unreachable)
+Tests: 136 passed, 1 skipped (unit+invariants offline); 4 passed (integration) | Cold Run: 23s (backend+frontend, proxy up)
 
 # VoiceGuard Technical Submission
 
 - **Repository**: https://github.com/Kishorekselvan/Voiceguard
-- **Branch / Target Commit Hash**: `feat/voiceguard-evaluator-optimization` (`53a46cc158cc01a39465afc92b10194e196e8cde`)
+- **Branch / Target Commit Hash**: `main` (`3ebd35095cde401ddb9b684313307227134c9e79`)
 
 ## 1. Problem Definition
 Autonomous voice agents handling regulated financial workflows risk exposing sensitive customer data (`P01`), soliciting OTPs/credentials (`P02`), bypassing identity verification (`P03`), making unauthorized guarantees (`P04`), coercing callers (`P05`), misrepresenting terms (`P06`), or refusing escalation (`P07`). Manual QA cannot audit 100% of calls, while naive LLM-only checks fail open on outages or hallucinate evidence. All seven policies (`P01`–`P07`, bundle `2026.12.04-v4`, `approved_by_yubi: false`) are prototype assumptions, not confirmed Yubi internal policies.
@@ -30,7 +30,7 @@ VoiceGuard audits a lending/collections voice agent whose calls must be checked 
 - **Ollama optional, not default** — meets the 3-minute one-command run — local AI requires a large download.
 
 ## 3. User Interface Design
-The `frontend/` React 18 + TypeScript reviewer dashboard displays pipeline health, AI queue depth, provider readiness (`GET /api/v1/monitoring/ai` checks proxy `/health` with a 3s timeout without failing `/ready` when `AI_REQUIRED=false`), paginated call lists, and masked turn-by-turn audit timelines where sensitive tokens are redacted while preserving exact offsets.
+The `frontend/` React 19 + TypeScript + Vite compliance operations dashboard (served at `http://127.0.0.1:8080` via Nginx reverse proxy) provides 8 views: Overview (KPIs, SVG donut & P01–P07 charts, activity timeline), Calls (paginated search + 6-tab Call Detail with masked timeline & finding resolution), Transcript Ingestion (single, batch, audio STT), Workflow Events, Review Queue, AI Monitoring, Policy Registry, and System Health. Role-scoped tokens stay in memory only.
 
 ## 4. System Architecture and Technical Approach
 - **Durable Intake & Outbox**: FastAPI computes SHA-256 `payload_hash`, serializes `calls`, and atomically writes `transcript_events` + `outbox_events` to PostgreSQL 16; `outbox_publisher.py` publishes to `apache/kafka-native:3.9.0`.
@@ -43,7 +43,7 @@ The `frontend/` React 18 + TypeScript reviewer dashboard displays pipeline healt
 
 ## 6. Empirical Benchmarks and Performance Metrics
 Measured on Windows 11 (`bash scripts/run_eval.sh` / isolated Compose without `ai` profile):
-- **Live Proxy Run**: **`21s`** script total (**`31.79s`** wall time pre-pin; **`21s`** / **`32.41s`** wall time after digest pinning), exit `0`; `demo-c5-e1` executed live proxy inference (`model=openai/gpt-oss-20b`, `ai_status=VIOLATION_SUSPECTED`, `guard_status=SAFE`, `latency_ms=1153.74`), `events_dlq=0`.
+- **Live Proxy Run (Backend + Frontend)**: **`23s`** script total (**`30.79s`** wall time), exit `0`, dashboard live at `http://127.0.0.1:8080`; `demo-c5-e1` executed live proxy inference (`model=openai/gpt-oss-20b`, `ai_status=VIOLATION_SUSPECTED`, `guard_status=SAFE`, `latency_ms=1107.60`), `events_dlq=0`.
 - **Unreachable Proxy Run** (`AI_API_BASE_URL=http://127.0.0.1:9/v1`): **`19s`** script total (**`29.19s`** wall time), exit `0`; `demo-c5-e1` recorded `ai_status=FAILED` while preserving `call-demo-review-005` as `NEEDS_REVIEW`, `events_dlq=0`.
 - **Verification**: `ruff check src tests scripts benchmarks` (`All checks passed!`), unit + invariant `pytest -m "not integration" -q` (`136 passed, 1 skipped, 4 deselected` both locally and inside `--network none` `voiceguard:dev`), and integration `pytest tests/integration -q` (`4 passed`).
 

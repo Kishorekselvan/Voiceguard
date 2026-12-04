@@ -67,7 +67,7 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 ```bash
 make run
 ```
-*(Or on Windows without `make`: `bash scripts/run_eval.sh` — expected result: full stack boots, demo assertions pass, and script exits `0` in ~21s / under 180s.)*
+*(Or on Windows without `make`: `bash scripts/run_eval.sh` — builds backend + frontend, runs the sample audit in ~23s, prints `VoiceGuard Dashboard: http://127.0.0.1:8080`, and keeps the stack running. Stop with `make down`.)*
 
 ## AI Review
 
