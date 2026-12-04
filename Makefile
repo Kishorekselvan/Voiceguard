@@ -1,9 +1,10 @@
 .PHONY: run run-ai test lint down
 
 SHELL := bash
+EVAL_PROJECT ?= voiceguard-eval
 
 run:
-	bash scripts/run_eval.sh
+	EVAL_PROJECT=$(EVAL_PROJECT) bash scripts/run_eval.sh
 
 run-ai:
 	AI_PROVIDER=groq AI_ENABLED=true AI_REQUIRED=true GROQ_GUARD_ENABLED=true docker compose up --build -d --wait
@@ -17,4 +18,4 @@ lint:
 	docker run --rm --network none voiceguard:dev ruff check src tests scripts benchmarks
 
 down:
-	docker compose down --remove-orphans
+	docker compose -p $(EVAL_PROJECT) -f docker-compose.yml -f docker-compose.override.yml down --remove-orphans

@@ -241,6 +241,22 @@ services:
       DEMO_SAMPLES_PATH: data/samples/synthetic_conversations.json
     restart: "no"
 
+  frontend:
+    image: voiceguard-frontend:local
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
 volumes:
   pg_data:
   kafka_data:

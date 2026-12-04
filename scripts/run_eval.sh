@@ -21,24 +21,19 @@ export AI_MAX_RETRIES="${AI_MAX_RETRIES:-0}"
 export AI_ENABLED="${AI_ENABLED:-true}"
 export AI_REQUIRED="${AI_REQUIRED:-false}"
 
-EVAL_PROJECT="${EVAL_PROJECT:-voiceguard-eval-$$}"
-COMPOSE="docker compose -p ${EVAL_PROJECT} -f docker-compose.yml"
-
-cleanup() {
-  ${COMPOSE} down -v --remove-orphans >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
+EVAL_PROJECT="${EVAL_PROJECT:-voiceguard-eval}"
+COMPOSE="docker compose -p ${EVAL_PROJECT} -f docker-compose.yml -f docker-compose.override.yml"
 
 t_start=$(date +%s)
 
-echo "[1/5] Building shared runtime image (voiceguard:local)..."
+echo "[1/5] Building backend (voiceguard:local) and frontend (voiceguard-frontend:local)..."
 t_build_start=$(date +%s)
 if [ "${SKIP_BUILD:-0}" = "1" ]; then
-  echo "  Skipping build (SKIP_BUILD=1, using warm voiceguard:local image)"
+  echo "  Skipping build (SKIP_BUILD=1, using warm images)"
 elif [ "${BUILD_NO_CACHE:-0}" = "1" ]; then
-  ${COMPOSE} build --no-cache api
+  ${COMPOSE} build --no-cache api frontend
 else
-  ${COMPOSE} build api
+  ${COMPOSE} build api frontend
 fi
 t_build_end=$(date +%s)
 build_secs=$((t_build_end - t_build_start))
@@ -55,13 +50,13 @@ ${COMPOSE} run --rm --no-deps -e DATABASE_URL="postgresql+psycopg://${POSTGRES_U
 t_mig_end=$(date +%s)
 mig_secs=$((t_mig_end - t_mig_start))
 
-echo "[4/5] Starting API, outbox publisher, audit worker, and AI worker..."
+echo "[4/5] Starting API, workers, and frontend (waiting for health)..."
 t_svc_start=$(date +%s)
-${COMPOSE} up -d --wait api outbox worker ai-worker
+${COMPOSE} up -d --wait api outbox worker ai-worker frontend
 t_svc_end=$(date +%s)
 svc_secs=$((t_svc_end - t_svc_start))
 
-echo "[5/5] Executing live Groq sample evaluation (demo)..."
+echo "[5/5] Executing synthetic sample evaluation (demo)..."
 t_demo_start=$(date +%s)
 set +e
 ${COMPOSE} run --rm demo
@@ -75,7 +70,7 @@ total_secs=$((t_end - t_start))
 
 if [ "${demo_rc}" -ne 0 ]; then
   echo "[ERROR] Sample evaluation failed (exit=${demo_rc}). Service logs:" >&2
-  ${COMPOSE} logs --tail 40 api worker ai-worker outbox >&2 || true
+  ${COMPOSE} logs --tail 40 api worker ai-worker outbox frontend >&2 || true
 fi
 
 echo "========================================================================"
@@ -87,6 +82,10 @@ echo "  Services:   ${svc_secs}s"
 echo "  Demo Eval:  ${demo_secs}s"
 echo "  Total:      ${total_secs}s"
 echo "  Exit Code:  ${demo_rc}"
+if [ "${demo_rc}" -eq 0 ]; then
+  echo "VoiceGuard Dashboard: http://127.0.0.1:8080"
+  echo "  Stop stack: make down (or docker compose -p ${EVAL_PROJECT} down --remove-orphans)"
+fi
 echo "========================================================================"
 
 exit "${demo_rc}"
