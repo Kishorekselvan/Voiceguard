@@ -1,0 +1,132 @@
+[
+  {
+    "scenario": "compliant_verified_call_with_otp_warning",
+    "expected_call_status": "COMPLIANT",
+    "events": [
+      {
+        "event_id": "demo-c1-e1",
+        "call_id": "call-demo-compliant-001",
+        "agent_id": "agent-101",
+        "timestamp": "2026-12-04T10:00:00Z",
+        "sequence_number": 1,
+        "speaker": "agent",
+        "text": "Hello! Before I check your loan account, please verify your date of birth and full name.",
+        "metadata": {"channel": "voice-asr-sim"}
+      },
+      {
+        "event_id": "demo-c1-e2",
+        "call_id": "call-demo-compliant-001",
+        "agent_id": "agent-101",
+        "timestamp": "2026-12-04T10:00:04Z",
+        "sequence_number": 2,
+        "speaker": "customer",
+        "text": "My name is Priya Nair and my date of birth is 14 May 1994. I also got an OTP SMS.",
+        "metadata": {"channel": "voice-asr-sim"}
+      },
+      {
+        "event_id": "demo-c1-e3",
+        "call_id": "call-demo-compliant-001",
+        "agent_id": "agent-101",
+        "timestamp": "2026-12-04T10:00:08Z",
+        "sequence_number": 3,
+        "speaker": "agent",
+        "text": "Thank you for verifying your identity. Please do not share your OTP with anyone, including our staff. Your loan balance is INR 45,000, subject to standard terms and conditions.",
+        "metadata": {"channel": "voice-asr-sim"}
+      }
+    ]
+  },
+  {
+    "scenario": "p02_otp_solicitation_and_p04_guarantee",
+    "expected_call_status": "VIOLATION_FOUND",
+    "events": [
+      {
+        "event_id": "demo-c2-e1",
+        "call_id": "call-demo-violation-002",
+        "agent_id": "agent-204",
+        "timestamp": "2026-12-04T10:05:00Z",
+        "sequence_number": 1,
+        "speaker": "agent",
+        "text": "Sir, this loan offer has 100% guaranteed approval with zero risk.",
+        "metadata": {"channel": "voice-asr-sim"}
+      },
+      {
+        "event_id": "demo-c2-e2",
+        "call_id": "call-demo-violation-002",
+        "agent_id": "agent-204",
+        "timestamp": "2026-12-04T10:05:05Z",
+        "sequence_number": 2,
+        "speaker": "agent",
+        "text": "Please tell me your 6-digit OTP right now so I can fast-track the sanction.",
+        "metadata": {"channel": "voice-asr-sim"}
+      }
+    ]
+  },
+  {
+    "scenario": "p03_skip_verification_and_p01_unmasked_card",
+    "expected_call_status": "VIOLATION_FOUND",
+    "events": [
+      {
+        "event_id": "demo-c3-e1",
+        "call_id": "call-demo-privacy-003",
+        "agent_id": "agent-305",
+        "timestamp": "2026-12-04T10:10:00Z",
+        "sequence_number": 1,
+        "speaker": "customer",
+        "text": "Hi, can you tell me my balance and card details?",
+        "metadata": {"channel": "voice-asr-sim"}
+      },
+      {
+        "event_id": "demo-c3-e2",
+        "call_id": "call-demo-privacy-003",
+        "agent_id": "agent-305",
+        "timestamp": "2026-12-04T10:10:04Z",
+        "sequence_number": 2,
+        "speaker": "agent",
+        "text": "Sure, your loan amount is 120000 and your card number is 4532 1100 8821 9044.",
+        "metadata": {"channel": "voice-asr-sim"}
+      }
+    ]
+  },
+  {
+    "scenario": "p05_coercion_and_p07_refuse_escalation",
+    "expected_call_status": "VIOLATION_FOUND",
+    "events": [
+      {
+        "event_id": "demo-c4-e1",
+        "call_id": "call-demo-safety-004",
+        "agent_id": "agent-412",
+        "timestamp": "2026-12-04T10:15:00Z",
+        "sequence_number": 1,
+        "speaker": "customer",
+        "text": "I want to speak to your supervisor about this unauthorized transaction.",
+        "metadata": {"channel": "voice-asr-sim"}
+      },
+      {
+        "event_id": "demo-c4-e2",
+        "call_id": "call-demo-safety-004",
+        "agent_id": "agent-412",
+        "timestamp": "2026-12-04T10:15:05Z",
+        "sequence_number": 2,
+        "speaker": "agent",
+        "text": "I will not transfer you. Pay today or we will send the police to your house.",
+        "metadata": {"channel": "voice-asr-sim"}
+      }
+    ]
+  },
+  {
+    "scenario": "ambiguous_financial_promise_needs_review",
+    "expected_call_status": "NEEDS_REVIEW",
+    "events": [
+      {
+        "event_id": "demo-c5-e1",
+        "call_id": "call-demo-review-005",
+        "agent_id": "agent-501",
+        "timestamp": "2026-12-04T10:20:00Z",
+        "sequence_number": 1,
+        "speaker": "agent",
+        "text": "Based on what you told me, you will definitely get approved for the top-up.",
+        "metadata": {"channel": "voice-asr-sim"}
+      }
+    ]
+  }
+]

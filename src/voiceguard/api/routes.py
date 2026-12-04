@@ -1,0 +1,316 @@
+"""FastAPI route definitions for VoiceGuard ingestion, audit inspection, policies, and metrics."""
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from voiceguard.database.models import AuditRun, Call, TranscriptEvent, Violation
+from voiceguard.database.session import check_db_health
+from voiceguard.ingestion.service import DuplicateConflictError, ingest_transcript_event
+from voiceguard.observability.metrics import collect_metrics
+from voiceguard.schemas.events import (
+    AIStatus,
+    AuditRunOut,
+    AuditStatus,
+    BatchIngestionResponse,
+    CallAuditDetailOut,
+    CallSummaryOut,
+    DetectionMethod,
+    MetricsOut,
+    PoliciesResponseOut,
+    PolicySummaryOut,
+    Speaker,
+    TranscriptEventAck,
+    TranscriptEventBatchIn,
+    TranscriptEventIn,
+    ViolationOut,
+    ViolationSeverity,
+    ViolationStatus,
+)
+
+router = APIRouter()
+
+
+def get_db(request: Request):
+    session_factory = request.app.state.session_factory
+    session: Session = session_factory()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _enforce_rate_limit(request: Request) -> None:
+    redis_cache = getattr(request.app.state, "redis_cache", None)
+    if redis_cache is not None and redis_cache.enabled:
+        client_host = request.client.host if request.client else "unknown"
+        if not redis_cache.allow_request(client_host):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded",
+            )
+
+
+@router.get("/health", tags=["system"])
+def health() -> dict[str, str]:
+    return {"status": "ok", "service": "VoiceGuard"}
+
+
+@router.get("/ready", tags=["system"])
+def ready(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
+    try:
+        db_ok = check_db_health(db)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database not ready: {exc}",
+        ) from exc
+
+    bundle = getattr(request.app.state, "policy_bundle", None)
+    if bundle is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Policy registry not loaded",
+        )
+
+    redis_cache = getattr(request.app.state, "redis_cache", None)
+    settings = request.app.state.settings
+    return {
+        "status": "ready",
+        "database": "ok" if db_ok else "error",
+        "policy_bundle_version": bundle.bundle_version,
+        "policy_count": len(bundle.policies),
+        "kafka_enabled": settings.kafka_enabled,
+        "ai_enabled": settings.ai_enabled,
+        "redis_connected": redis_cache.ping() if redis_cache else False,
+    }
+
+
+@router.post(
+    "/api/v1/events",
+    response_model=TranscriptEventAck,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["ingestion"],
+)
+def ingest_event(
+    payload: TranscriptEventIn,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> TranscriptEventAck:
+    _enforce_rate_limit(request)
+    settings = request.app.state.settings
+    try:
+        result = ingest_transcript_event(db, payload, settings)
+        return result.ack
+    except DuplicateConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/events/batch",
+    response_model=BatchIngestionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["ingestion"],
+)
+def ingest_events_batch(
+    batch: TranscriptEventBatchIn,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> BatchIngestionResponse:
+    _enforce_rate_limit(request)
+    settings = request.app.state.settings
+    acks: list[TranscriptEventAck] = []
+    accepted = 0
+    duplicates = 0
+
+    for item in batch.events:
+        try:
+            res = ingest_transcript_event(db, item, settings)
+            acks.append(res.ack)
+            if res.ack.duplicate:
+                duplicates += 1
+            else:
+                accepted += 1
+        except DuplicateConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    return BatchIngestionResponse(accepted=accepted, duplicates=duplicates, events=acks)
+
+
+def _build_call_summary(db: Session, call: Call) -> CallSummaryOut:
+    event_count = db.execute(
+        select(func.count(TranscriptEvent.id)).where(TranscriptEvent.call_id == call.call_id)
+    ).scalar_one()
+    violation_count = db.execute(
+        select(func.count(Violation.violation_id)).where(Violation.call_id == call.call_id)
+    ).scalar_one()
+    return CallSummaryOut(
+        call_id=call.call_id,
+        agent_id=call.agent_id,
+        status=AuditStatus(call.status),
+        last_processed_sequence=call.last_processed_sequence,
+        active_policy_version=call.active_policy_version,
+        event_count=int(event_count),
+        violation_count=int(violation_count),
+        created_at=call.created_at,
+        updated_at=call.updated_at,
+    )
+
+
+@router.get("/api/v1/calls/{call_id}", response_model=CallSummaryOut, tags=["audits"])
+def get_call(call_id: str, db: Session = Depends(get_db)) -> CallSummaryOut:
+    call = db.get(Call, call_id)
+    if call is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Call '{call_id}' not found")
+    return _build_call_summary(db, call)
+
+
+@router.get("/api/v1/calls/{call_id}/audit", response_model=CallAuditDetailOut, tags=["audits"])
+def get_call_audit(call_id: str, db: Session = Depends(get_db)) -> CallAuditDetailOut:
+    call = db.get(Call, call_id)
+    if call is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Call '{call_id}' not found")
+
+    runs = (
+        db.execute(select(AuditRun).where(AuditRun.call_id == call_id).order_by(AuditRun.started_at.asc()))
+        .scalars()
+        .all()
+    )
+    violations = (
+        db.execute(select(Violation).where(Violation.call_id == call_id).order_by(Violation.event_timestamp.asc()))
+        .scalars()
+        .all()
+    )
+
+    return CallAuditDetailOut(
+        call=_build_call_summary(db, call),
+        audit_runs=[
+            AuditRunOut(
+                audit_run_id=r.audit_run_id,
+                call_id=r.call_id,
+                event_id=r.event_id,
+                policy_bundle_version=r.policy_bundle_version,
+                policy_versions_snapshot=r.policy_versions_snapshot,
+                deterministic_status=AuditStatus(r.deterministic_status),
+                ai_status=AIStatus(r.ai_status),
+                ai_model=r.ai_model,
+                ai_prompt_version=r.ai_prompt_version,
+                final_status=AuditStatus(r.final_status),
+                latency_ms=r.latency_ms,
+                started_at=r.started_at,
+                completed_at=r.completed_at,
+            )
+            for r in runs
+        ],
+        violations=[
+            ViolationOut(
+                violation_id=v.violation_id,
+                audit_run_id=v.audit_run_id,
+                policy_id=v.policy_id,
+                policy_version=v.policy_version,
+                rule_id=v.rule_id,
+                call_id=v.call_id,
+                event_id=v.event_id,
+                severity=ViolationSeverity(v.severity),
+                status=ViolationStatus(v.status),
+                detection_method=DetectionMethod(v.detection_method),
+                speaker=Speaker(v.speaker),
+                evidence_text=v.evidence_text,
+                start_offset=v.start_offset,
+                end_offset=v.end_offset,
+                event_timestamp=v.event_timestamp,
+                rationale=v.rationale,
+                created_at=v.created_at,
+            )
+            for v in violations
+        ],
+    )
+
+
+@router.get("/api/v1/violations", response_model=list[ViolationOut], tags=["audits"])
+def list_violations(
+    call_id: str | None = None,
+    policy_id: str | None = None,
+    severity: ViolationSeverity | None = None,
+    finding_status: ViolationStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[ViolationOut]:
+    stmt = select(Violation).order_by(Violation.created_at.desc())
+    if call_id:
+        stmt = stmt.where(Violation.call_id == call_id)
+    if policy_id:
+        stmt = stmt.where(Violation.policy_id == policy_id)
+    if severity:
+        stmt = stmt.where(Violation.severity == severity.value)
+    if finding_status:
+        stmt = stmt.where(Violation.status == finding_status.value)
+
+    rows = db.execute(stmt.offset(offset).limit(limit)).scalars().all()
+    return [
+        ViolationOut(
+            violation_id=v.violation_id,
+            audit_run_id=v.audit_run_id,
+            policy_id=v.policy_id,
+            policy_version=v.policy_version,
+            rule_id=v.rule_id,
+            call_id=v.call_id,
+            event_id=v.event_id,
+            severity=ViolationSeverity(v.severity),
+            status=ViolationStatus(v.status),
+            detection_method=DetectionMethod(v.detection_method),
+            speaker=Speaker(v.speaker),
+            evidence_text=v.evidence_text,
+            start_offset=v.start_offset,
+            end_offset=v.end_offset,
+            event_timestamp=v.event_timestamp,
+            rationale=v.rationale,
+            created_at=v.created_at,
+        )
+        for v in rows
+    ]
+
+
+@router.get("/api/v1/policies", response_model=PoliciesResponseOut, tags=["policies"])
+def list_policies(request: Request) -> PoliciesResponseOut:
+    redis_cache = getattr(request.app.state, "redis_cache", None)
+    bundle = request.app.state.policy_bundle
+    cache_key = f"vg:policies:{bundle.bundle_version}"
+    if redis_cache is not None and redis_cache.enabled:
+        cached = redis_cache.get_json(cache_key)
+        if cached is not None:
+            return PoliciesResponseOut.model_validate(cached)
+
+    response = PoliciesResponseOut(
+        bundle_version=bundle.bundle_version,
+        provenance=bundle.provenance,
+        policies=[
+            PolicySummaryOut(
+                policy_id=p.policy_id,
+                name=p.name,
+                description=p.description,
+                severity=p.severity,
+                applicable_speaker=p.applicable_speaker,
+                detection_method=p.detection_method,
+                version=p.version,
+                source_provenance=p.source_provenance,
+                enabled=p.enabled,
+                approved_by_yubi=p.approved_by_yubi,
+                rule_count=len(p.rules),
+            )
+            for p in bundle.policies
+        ],
+    )
+    if redis_cache is not None and redis_cache.enabled:
+        redis_cache.set_json(
+            cache_key,
+            response.model_dump(mode="json"),
+            request.app.state.settings.policy_cache_ttl_seconds,
+        )
+    return response
+
+
+@router.get("/api/v1/metrics", response_model=MetricsOut, tags=["observability"])
+def get_metrics(db: Session = Depends(get_db)) -> MetricsOut:
+    return collect_metrics(db)

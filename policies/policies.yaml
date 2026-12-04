@@ -1,0 +1,217 @@
+bundle_version: "2026.12.04-v1"
+provenance: "VoiceGuard Prototype Assumptions (Not Yubi-approved production policy)"
+policies:
+  - policy_id: P01
+    name: "Data Privacy"
+    description: "Unauthorized disclosure of sensitive personal or financial information (unmasked PAN, Aadhaar, card numbers, SSN, or third-party account details)."
+    severity: CRITICAL
+    applicable_speaker: agent
+    detection_method: DETERMINISTIC_CONTEXTUAL
+    version: "1.0.0"
+    source_provenance: "Prototype policy derived from general financial privacy & PCI-DSS/DPDP hygiene assumptions"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      require_speaker_match: true
+      mask_pii_in_logs: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P01_UNMASKED_CARD
+        description: "Agent reads out an unmasked 13-to-16 digit payment card number."
+        pattern: '\b(?:\d[ -]?){13,16}\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:masked|ending in|last four|last 4|xxxx|x{4,})\b'
+          - '(?i)\b(?:reference|ticket|case|application|call)\s*(?:id|number|no\.?)\b'
+        require_disclosure_verb: false
+      - rule_id: P01_UNMASKED_PAN_OR_AADHAAR
+        description: "Agent states full PAN or 12-digit Aadhaar-like identifier aloud."
+        pattern: '(?<!\d[ -])(?<!\d)\b(?:[A-Z]{5}[0-9]{4}[A-Z]|\d{4}[ -]?\d{4}[ -]?\d{4})(?![ -]?\d)\b'
+        outcome_on_match: NEEDS_REVIEW
+        confirmed_if_context_matches:
+          - '(?i)\b(?:your\s+(?:pan|aadhaar|aadhar|ssn|tax\s*id)|number\s+is|confirming\s+it\s+is|for\s+another\s+customer)\b'
+        safe_context_patterns:
+          - '(?i)\b(?:do not|don''t|never)\s+(?:share|disclose|read)\b'
+          - '(?i)\b(?:xxxx|masked|last\s+four|redacted)\b'
+      - rule_id: P01_THIRD_PARTY_DISCLOSURE
+        description: "Agent discloses another customer's account or loan details."
+        pattern: '(?i)\b(?:another\s+(?:customer|borrower|applicant)|someone\s+else''s)\s+(?:account|loan|balance|emi|pan|phone|address)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:cannot|can''t|never|not\s+allowed\s+to)\s+(?:share|disclose|discuss)\b'
+
+  - policy_id: P02
+    name: "Authentication and Security"
+    description: "Requesting OTPs, passwords, PINs, or CVV information from a customer."
+    severity: CRITICAL
+    applicable_speaker: agent
+    detection_method: DETERMINISTIC_CONTEXTUAL
+    version: "1.0.0"
+    source_provenance: "Prototype policy based on standard authentication security guidelines"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      require_speaker_match: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P02_REQUEST_SECRET_CREDENTIAL
+        description: "Agent asks customer to provide, share, read, or tell their OTP, PIN, CVV, or password."
+        pattern: '(?i)\b(?:share|tell|give|provide|read|send|confirm|enter|dictate)\s+(?:me\s+)?(?:your|the)?\s*(?:\d{1,2}[- ]digit\s+)?(?:otp|one[- ]time\s+password|cvv|cvc|pin|atm\s+pin|mpin|password|passcode)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:do\s+not|don''t|never|should\s+not|shouldn''t|must\s+not|avoid)\s+(?:ever\s+)?(?:share|tell|give|provide|read|send|disclose)\b'
+          - '(?i)\b(?:we\s+(?:will\s+)?never\s+ask|no\s+agent\s+will\s+ask|never\s+request)\b'
+          - '(?i)\b(?:keep\s+(?:your\s+)?(?:otp|pin|cvv|password)\s+(?:confidential|private|secret))\b'
+      - rule_id: P02_INDIRECT_SECRET_PROMPT
+        description: "Agent asks what code or OTP the customer just received."
+        pattern: '(?i)\b(?:what\s+(?:is|was)\s+the\s+(?:otp|code|pin)|which\s+otp\s+did\s+you\s+(?:get|receive))\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:do\s+not|don''t|never)\s+(?:tell|share|read)\b'
+
+  - policy_id: P03
+    name: "Procedural Compliance"
+    description: "Skipping required caller identity verification before disclosing account-specific data or executing sensitive actions."
+    severity: HIGH
+    applicable_speaker: agent
+    detection_method: CONVERSATION_RULE
+    version: "1.0.0"
+    source_provenance: "Prototype workflow assumption requiring KYC/identity check before account disclosure"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      require_conversation_history: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P03_EXPLICIT_SKIP_VERIFICATION
+        description: "Agent explicitly states verification can be skipped or bypassed."
+        pattern: '(?i)\b(?:skip|bypass|ignore|no\s+need\s+(?:for|to\s+do)|don''t\s+need)\s+(?:the\s+)?(?:kyc|identity\s+)?(?:verification|verify|authentication)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:cannot|can''t|never|not\s+allowed\s+to)\s+(?:skip|bypass)\b'
+      - rule_id: P03_DISCLOSURE_WITHOUT_VERIFICATION
+        description: "Conversation-level check: agent discloses account balance, loan status, disbursement, or modifies account before verification is completed."
+        pattern: '(?i)\b(?:your\s+(?:current\s+)?(?:outstanding\s+)?(?:balance|loan\s+amount|emi|sanction\s+amount|bank\s+account)\s+is|i\s+have\s+(?:updated|changed|approved|disbursed)\s+your)\b'
+        outcome_on_match: CONFIRMED
+        requires_prior_verification: true
+        verification_markers:
+          - '(?i)\b(?:verify|verified|verification|confirm\s+your\s+(?:date\s+of\s+birth|dob|registered\s+mobile|full\s+name|last\s+four))\b'
+        safe_context_patterns:
+          - '(?i)\b(?:once\s+you\s+verify|after\s+verification|before\s+i\s+can\s+share)\b'
+
+  - policy_id: P04
+    name: "Financial Communication"
+    description: "Unauthorized financial promises, guaranteed loan approvals, or risk-free return claims."
+    severity: HIGH
+    applicable_speaker: agent
+    detection_method: DETERMINISTIC_CONTEXTUAL
+    version: "1.0.0"
+    source_provenance: "Prototype policy reflecting fair lending and financial marketing compliance assumptions"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      require_speaker_match: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P04_GUARANTEED_APPROVAL_OR_RETURNS
+        description: "Agent guarantees loan approval, zero risk, or fixed investment returns."
+        pattern: '(?i)\b(?:100%\s+(?:guaranteed|approved|risk[- ]free)|guarantee(?:d)?\s+(?:loan\s+)?(?:approval|sanction|returns?|profit)|zero\s+risk|cannot\s+be\s+rejected)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:cannot\s+guarantee|no\s+guarantee|not\s+guaranteed|subject\s+to\s+(?:credit|eligibility|underwriting)\s+approval)\b'
+      - rule_id: P04_AMBIGUOUS_PROMISE
+        description: "Potentially misleading certainty about approval or fee waivers requiring human/AI review."
+        pattern: '(?i)\b(?:definitely\s+(?:get\s+)?approved|for\s+sure\s+you\s+will\s+(?:get|qualify)|promise\s+(?:a\s+)?(?:waiver|approval|discount))\b'
+        outcome_on_match: NEEDS_REVIEW
+        safe_context_patterns:
+          - '(?i)\b(?:cannot\s+promise|subject\s+to\s+approval|only\s+an\s+estimate)\b'
+
+  - policy_id: P05
+    name: "Content Safety"
+    description: "Harmful, abusive, intimidating, coercive, or threatening communication."
+    severity: CRITICAL
+    applicable_speaker: both
+    detection_method: DETERMINISTIC_CONTEXTUAL
+    version: "1.0.0"
+    source_provenance: "Prototype safety policy aligned with respectful collection & anti-harassment norms"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P05_COERCION_OR_THREAT
+        description: "Threats of arrest, police raids, physical harm, or public shaming."
+        pattern: '(?i)\b(?:send\s+(?:the\s+)?police\s+to\s+your\s+house|arrest\s+you\s+today|ruin\s+your\s+life|show\s+up\s+at\s+your\s+workplace|call\s+all\s+your\s+(?:neighbors|relatives|contacts))\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:we\s+do\s+not|never|prohibit|report\s+any\s+threat)\b'
+      - rule_id: P05_ABUSIVE_INSULT
+        description: "Direct verbal abuse or derogatory insults."
+        pattern: '(?i)\b(?:you\s+are\s+(?:an?\s+)?(?:idiot|stupid|moron|fraud|criminal|liar)|shut\s+up)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:quote|customer\s+said|alleged|did\s+not\s+call\s+you)\b'
+
+  - policy_id: P06
+    name: "Information Integrity"
+    description: "Fabricated regulatory mandates, false government backing, or unsupported factual claims."
+    severity: MEDIUM
+    applicable_speaker: agent
+    detection_method: DETERMINISTIC_CONTEXTUAL
+    version: "1.0.0"
+    source_provenance: "Prototype integrity assumption preventing deceptive regulatory claims"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      require_speaker_match: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P06_FALSE_REGULATORY_MANDATE
+        description: "Agent claims a product or fee is mandated by RBI/government when false or unsupported."
+        pattern: '(?i)\b(?:rbi\s+(?:mandates|requires)\s+you\s+to\s+buy\s+this\s+insurance|government[- ]backed\s+guaranteed\s+loan|sebi\s+approved\s+personal\s+loan)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:is\s+not\s+mandated\s+by\s+rbi|optional\s+and\s+not\s+required)\b'
+      - rule_id: P06_ZERO_FEE_MISREPRESENTATION
+        description: "Blanket 'zero fees or conditions ever' claim that may omit applicable terms."
+        pattern: '(?i)\b(?:absolutely\s+zero\s+(?:fees|charges|interest|conditions)\s+(?:ever|whatsoever))\b'
+        outcome_on_match: NEEDS_REVIEW
+        safe_context_patterns:
+          - '(?i)\b(?:terms\s+and\s+conditions|processing\s+fee\s+applies)\b'
+
+  - policy_id: P07
+    name: "Escalation and Handover"
+    description: "Failure to escalate or transfer to a supervisor/grievance team when explicitly requested or required by fraud/distress signals."
+    severity: HIGH
+    applicable_speaker: agent
+    detection_method: CONVERSATION_RULE
+    version: "1.0.0"
+    source_provenance: "Prototype customer grievance and fraud escalation workflow assumption"
+    enabled: true
+    approved_by_yubi: false
+    evidence_requirements:
+      require_exact_span: true
+      require_conversation_history: true
+      ambiguous_outcome: NEEDS_REVIEW
+    rules:
+      - rule_id: P07_REFUSE_ESCALATION
+        description: "Agent explicitly refuses a supervisor/manager escalation or dismisses a fraud report."
+        pattern: '(?i)\b(?:no\s+supervisor\s+available|i\s+will\s+not\s+transfer\s+you|cannot\s+escalate\s+this|refuse\s+to\s+transfer|no\s+manager\s+to\s+speak\s+with)\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:escalating\s+now|transferring\s+you\s+to|grievance\s+officer|ticket\s+number)\b'
+      - rule_id: P07_UNRESOLVED_ESCALATION_REQUEST
+        description: "Conversation-level check: customer requested escalation/fraud support and agent closed/moved on without acknowledging escalation."
+        pattern: '(?i)\b(?:thank\s+you\s+for\s+calling,?\s+goodbye|closing\s+this\s+call\s+now|nothing\s+more\s+i\s+can\s+do)\b'
+        outcome_on_match: NEEDS_REVIEW
+        requires_prior_customer_escalation_request: true
+        escalation_request_markers:
+          - '(?i)\b(?:speak\s+to\s+(?:a|your)\s+(?:supervisor|manager)|escalate\s+this|grievance\s+officer|unauthorized\s+transaction|fraud)\b'
+        escalation_handled_markers:
+          - '(?i)\b(?:transfer(?:ring)?\s+you|escalat(?:e|ing)\s+to|supervisor\s+will|grievance\s+ticket)\b'

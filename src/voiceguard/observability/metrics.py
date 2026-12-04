@@ -1,0 +1,71 @@
+"""Database-backed operational metrics collector."""
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from voiceguard.database.models import (
+    AuditRun,
+    Call,
+    OutboxEvent,
+    ProcessingFailure,
+    TranscriptEvent,
+    Violation,
+)
+from voiceguard.schemas.events import MetricsOut
+
+
+def collect_metrics(session: Session) -> MetricsOut:
+    """Aggregate live pipeline metrics directly from PostgreSQL."""
+    total_calls = session.execute(select(func.count(Call.call_id))).scalar_one()
+    total_events = session.execute(select(func.count(TranscriptEvent.id))).scalar_one()
+    events_processed = session.execute(
+        select(func.count(TranscriptEvent.id)).where(TranscriptEvent.processing_status == "PROCESSED")
+    ).scalar_one()
+    events_pending = session.execute(
+        select(func.count(TranscriptEvent.id)).where(
+            TranscriptEvent.processing_status.in_(["ACCEPTED", "PUBLISHED"])
+        )
+    ).scalar_one()
+    events_dlq = session.execute(
+        select(func.count(TranscriptEvent.id)).where(TranscriptEvent.processing_status == "DLQ")
+    ).scalar_one()
+
+    outbox_pending = session.execute(
+        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "PENDING")
+    ).scalar_one()
+    outbox_published = session.execute(
+        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "PUBLISHED")
+    ).scalar_one()
+    outbox_failed = session.execute(
+        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "FAILED")
+    ).scalar_one()
+
+    total_audit_runs = session.execute(select(func.count(AuditRun.audit_run_id))).scalar_one()
+    total_violations = session.execute(select(func.count(Violation.violation_id))).scalar_one()
+    confirmed_violations = session.execute(
+        select(func.count(Violation.violation_id)).where(Violation.status == "CONFIRMED")
+    ).scalar_one()
+    needs_review_findings = session.execute(
+        select(func.count(Violation.violation_id)).where(Violation.status == "NEEDS_REVIEW")
+    ).scalar_one()
+    processing_failures = session.execute(select(func.count(ProcessingFailure.failure_id))).scalar_one()
+
+    status_rows = session.execute(select(Call.status, func.count(Call.call_id)).group_by(Call.status)).all()
+    calls_by_status = {str(status): int(cnt) for status, cnt in status_rows}
+
+    return MetricsOut(
+        total_calls=int(total_calls),
+        total_events=int(total_events),
+        events_processed=int(events_processed),
+        events_pending=int(events_pending),
+        events_dlq=int(events_dlq),
+        outbox_pending=int(outbox_pending),
+        outbox_published=int(outbox_published),
+        outbox_failed=int(outbox_failed),
+        total_audit_runs=int(total_audit_runs),
+        total_violations=int(total_violations),
+        confirmed_violations=int(confirmed_violations),
+        needs_review_findings=int(needs_review_findings),
+        processing_failures=int(processing_failures),
+        calls_by_status=calls_by_status,
+    )

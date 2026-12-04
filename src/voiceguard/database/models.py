@@ -1,0 +1,233 @@
+"""Normalized SQLAlchemy ORM models for VoiceGuard."""
+
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def gen_uuid() -> str:
+    return str(uuid4())
+
+
+JSONType = JSON().with_variant(JSONB(), "postgresql")
+
+
+class Base(DeclarativeBase):
+    """Declarative base for all VoiceGuard tables."""
+
+
+class Call(Base):
+    __tablename__ = "calls"
+
+    call_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    agent_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="PENDING", nullable=False)
+    last_processed_sequence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    active_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    events: Mapped[list["TranscriptEvent"]] = relationship(back_populates="call")
+    audit_runs: Mapped[list["AuditRun"]] = relationship(back_populates="call")
+    violations: Mapped[list["Violation"]] = relationship(back_populates="call")
+
+
+class TranscriptEvent(Base):
+    __tablename__ = "transcript_events"
+    __table_args__ = (
+        UniqueConstraint("call_id", "sequence_number", name="uq_transcript_call_seq"),
+        Index("ix_transcript_call_seq", "call_id", "sequence_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    event_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    call_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("calls.call_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    agent_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    sequence_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    speaker: Mapped[str] = mapped_column(String(16), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    event_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    processing_status: Mapped[str] = mapped_column(String(32), index=True, default="ACCEPTED", nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    call: Mapped["Call"] = relationship(back_populates="events")
+
+
+class Policy(Base):
+    __tablename__ = "policies"
+
+    policy_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    current_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    approved_by_yubi: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    versions: Mapped[list["PolicyVersion"]] = relationship(back_populates="policy")
+
+
+class PolicyVersion(Base):
+    __tablename__ = "policy_versions"
+    __table_args__ = (UniqueConstraint("policy_id", "version", "bundle_version", name="uq_policy_version_bundle"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    policy_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("policies.policy_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    version: Mapped[str] = mapped_column(String(32), nullable=False)
+    bundle_version: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    definition_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    source_provenance: Mapped[str] = mapped_column(Text, nullable=False)
+    approved_by_yubi: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    policy: Mapped["Policy"] = relationship(back_populates="versions")
+
+
+class AuditRun(Base):
+    __tablename__ = "audit_runs"
+    __table_args__ = (UniqueConstraint("event_id", "policy_bundle_version", name="uq_audit_run_event_policy"),)
+
+    audit_run_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    call_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("calls.call_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    event_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("transcript_events.event_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    policy_bundle_version: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    policy_versions_snapshot: Mapped[dict[str, str]] = mapped_column(JSONType, nullable=False)
+    deterministic_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    ai_status: Mapped[str] = mapped_column(String(32), default="DISABLED", nullable=False)
+    ai_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ai_prompt_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_raw_response: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    final_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    call: Mapped["Call"] = relationship(back_populates="audit_runs")
+    violations: Mapped[list["Violation"]] = relationship(back_populates="audit_run")
+
+
+class Violation(Base):
+    __tablename__ = "violations"
+    __table_args__ = (
+        UniqueConstraint(
+            "call_id",
+            "event_id",
+            "policy_id",
+            "rule_id",
+            "start_offset",
+            "end_offset",
+            name="uq_violation_idempotency",
+        ),
+        Index("ix_violations_policy_severity", "policy_id", "severity"),
+    )
+
+    violation_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    audit_run_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("audit_runs.audit_run_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    call_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("calls.call_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    event_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("transcript_events.event_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    policy_id: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    rule_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    detection_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    speaker: Mapped[str] = mapped_column(String(16), nullable=False)
+    evidence_text: Mapped[str] = mapped_column(Text, nullable=False)
+    start_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rationale: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    audit_run: Mapped["AuditRun"] = relationship(back_populates="violations")
+    call: Mapped["Call"] = relationship(back_populates="violations")
+
+
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+    __table_args__ = (Index("ix_outbox_status_next_attempt", "status", "next_attempt_at"),)
+
+    outbox_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    event_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("transcript_events.event_id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+    )
+    aggregate_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    topic: Mapped[str] = mapped_column(String(128), nullable=False)
+    partition_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="PENDING", nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProcessingFailure(Base):
+    __tablename__ = "processing_failures"
+
+    failure_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    event_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    call_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    stage: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    error_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_dead_letter: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)

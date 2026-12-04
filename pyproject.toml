@@ -1,0 +1,21 @@
+[project]
+name = "voiceguard"
+version = "0.1.0"
+description = "Autonomous Voice Agent Compliance Auditing and Safety Validation Platform"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+markers = [
+    "integration: tests requiring live PostgreSQL and/or Kafka services",
+]
+
+[tool.ruff]
+line-length = 115
+target-version = "py312"
+src = ["src", "tests", "datasets", "benchmarks", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["B008"]

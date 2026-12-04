@@ -1,0 +1,198 @@
+"""Kafka producer, consumer, topic admin, and in-memory test broker."""
+
+import json
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from confluent_kafka import Consumer, KafkaError, Producer
+from confluent_kafka.admin import AdminClient, NewTopic
+
+from voiceguard.observability.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+@dataclass
+class BrokerMessage:
+    topic: str
+    key: str | None
+    value: dict[str, Any]
+    raw_handle: Any = None
+
+
+class MessageProducer(Protocol):
+    """Abstract producer interface shared by Kafka and InMemory test broker."""
+
+    def publish(self, topic: str, key: str, value: dict[str, Any]) -> None: ...
+
+
+class MessageConsumer(Protocol):
+    """Abstract consumer interface shared by Kafka and InMemory test broker."""
+
+    def poll_message(self, timeout_seconds: float = 1.0) -> BrokerMessage | None: ...
+
+    def commit_message(self, message: BrokerMessage) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class ConfluentKafkaProducer:
+    """Synchronous-flush Kafka producer preserving per-call key ordering."""
+
+    def __init__(self, bootstrap_servers: str) -> None:
+        self._producer = Producer(
+            {
+                "bootstrap.servers": bootstrap_servers,
+                "acks": "all",
+                "enable.idempotence": True,
+                "retries": 3,
+                "message.timeout.ms": 5000,
+            }
+        )
+
+    def publish(self, topic: str, key: str, value: dict[str, Any]) -> None:
+        delivery_error: list[str] = []
+
+        def _on_delivery(err: Any, _msg: Any) -> None:
+            if err is not None:
+                delivery_error.append(str(err))
+
+        payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        self._producer.produce(
+            topic=topic,
+            key=key.encode("utf-8"),
+            value=payload,
+            on_delivery=_on_delivery,
+        )
+        remaining = self._producer.flush(timeout=5.0)
+        if remaining > 0:
+            raise TimeoutError(f"Kafka producer flush timed out with {remaining} unsent messages")
+        if delivery_error:
+            raise RuntimeError(f"Kafka delivery failed: {delivery_error[0]}")
+
+    def publish_many(self, items: list[tuple[str, str, dict[str, Any]]]) -> list[str | None]:
+        """Produce a batch of messages and flush once, returning per-item error or None."""
+        errors: list[str | None] = [None] * len(items)
+        for idx, (topic, key, value) in enumerate(items):
+            payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
+
+            def _on_delivery(err: Any, _msg: Any, i: int = idx) -> None:
+                if err is not None:
+                    errors[i] = str(err)
+
+            self._producer.produce(
+                topic=topic,
+                key=key.encode("utf-8"),
+                value=payload,
+                on_delivery=_on_delivery,
+            )
+        remaining = self._producer.flush(timeout=10.0)
+        if remaining > 0:
+            for idx in range(len(items)):
+                if errors[idx] is None:
+                    errors[idx] = f"Kafka batch flush timed out ({remaining} unsent)"
+        return errors
+
+
+class ConfluentKafkaConsumer:
+    """Manual-commit Kafka consumer for at-least-once audit processing."""
+
+    def __init__(self, bootstrap_servers: str, group_id: str, topics: list[str]) -> None:
+        self._consumer = Consumer(
+            {
+                "bootstrap.servers": bootstrap_servers,
+                "group.id": group_id,
+                "auto.offset.reset": "earliest",
+                "enable.auto.commit": False,
+                "session.timeout.ms": 15000,
+            }
+        )
+        self._consumer.subscribe(topics)
+
+    def poll_message(self, timeout_seconds: float = 1.0) -> BrokerMessage | None:
+        msg = self._consumer.poll(timeout=timeout_seconds)
+        if msg is None:
+            return None
+        if msg.error():
+            err_code = msg.error().code()
+            if err_code == KafkaError._PARTITION_EOF:
+                return None
+            raise RuntimeError(f"Kafka consumer error: {msg.error()}")
+        raw_val = msg.value()
+        parsed = json.loads(raw_val.decode("utf-8")) if raw_val else {}
+        raw_key = msg.key().decode("utf-8") if msg.key() else None
+        return BrokerMessage(
+            topic=msg.topic(),
+            key=raw_key,
+            value=parsed,
+            raw_handle=msg,
+        )
+
+    def commit_message(self, message: BrokerMessage) -> None:
+        if message.raw_handle is not None:
+            self._consumer.commit(message=message.raw_handle, asynchronous=False)
+
+    def close(self) -> None:
+        self._consumer.close()
+
+
+class InMemoryBroker(MessageProducer, MessageConsumer):
+    """Deterministic in-memory Kafka broker double for fast unit/invariant tests without Docker."""
+
+    def __init__(self, subscribe_topics: list[str] | None = None) -> None:
+        self.topics: dict[str, deque[BrokerMessage]] = defaultdict(deque)
+        self.subscribe_topics = subscribe_topics or []
+        self.fail_next_publishes: int = 0
+        self.committed_messages: list[BrokerMessage] = []
+
+    def publish(self, topic: str, key: str, value: dict[str, Any]) -> None:
+        if self.fail_next_publishes > 0:
+            self.fail_next_publishes -= 1
+            raise RuntimeError("Simulated Kafka broker outage")
+        self.topics[topic].append(BrokerMessage(topic=topic, key=key, value=dict(value)))
+
+    def poll_message(self, timeout_seconds: float = 1.0) -> BrokerMessage | None:
+        for topic in self.subscribe_topics:
+            queue = self.topics.get(topic)
+            if queue:
+                return queue.popleft()
+        return None
+
+    def commit_message(self, message: BrokerMessage) -> None:
+        self.committed_messages.append(message)
+
+    def close(self) -> None:
+        return None
+
+
+def ensure_topics_exist(
+    bootstrap_servers: str,
+    topic_names: list[str],
+    num_partitions: int = 3,
+    replication_factor: int = 1,
+) -> None:
+    """Create required Kafka topics idempotently on KRaft broker."""
+    admin = AdminClient({"bootstrap.servers": bootstrap_servers})
+    metadata = admin.list_topics(timeout=10.0)
+    existing = set(metadata.topics.keys())
+    to_create = [
+        NewTopic(
+            topic=name,
+            num_partitions=num_partitions,
+            replication_factor=replication_factor,
+        )
+        for name in topic_names
+        if name not in existing
+    ]
+    if not to_create:
+        return
+    futures = admin.create_topics(to_create)
+    for topic_name, future in futures.items():
+        try:
+            future.result(timeout=10.0)
+            logger.info("Created Kafka topic", extra={"extra_data": {"topic": topic_name}})
+        except Exception as exc:  # noqa: BLE001
+            # Ignore TOPIC_ALREADY_EXISTS races
+            if "already exists" not in str(exc).lower():
+                raise

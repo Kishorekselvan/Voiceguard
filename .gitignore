@@ -1,0 +1,37 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment and secrets
+.env
+.env.local
+*.pem
+*.key
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Data, models, and transient benchmark outputs
+data/raw/
+data/external/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.bin
+*.gguf
+*.parquet
+benchmarks/reports/*.html
+!benchmarks/reports/.gitkeep
+pgdata/
+kafka_data/

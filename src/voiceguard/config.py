@@ -1,0 +1,73 @@
+"""Application configuration via environment variables."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings for VoiceGuard API, outbox publisher, and audit worker."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "VoiceGuard"
+    app_env: str = "development"
+    log_level: str = "INFO"
+
+    api_host: str = "0.0.0.0"
+    api_port: int = 8000
+
+    # Database
+    database_url: str = Field(default="postgresql+psycopg://voiceguard:voiceguard@localhost:5432/voiceguard")
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+
+    # Kafka
+    kafka_enabled: bool = True
+    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_topic_call_events: str = "voiceguard.call-events"
+    kafka_topic_audit_results: str = "voiceguard.audit-results"
+    kafka_topic_retry: str = "voiceguard.call-events-retry"
+    kafka_topic_dlq: str = "voiceguard.call-events-dlq"
+    kafka_consumer_group: str = "voiceguard-audit-workers"
+    kafka_max_retries: int = 3
+    kafka_retry_backoff_ms: int = 500
+    ordering_wait_max_retries: int = 5
+    ordering_retry_delay_ms: int = 200
+
+    # Outbox
+    outbox_poll_interval_seconds: float = 0.25
+    outbox_batch_size: int = 100
+    outbox_max_retries: int = 5
+
+    # Policies
+    policy_file_path: str = str(Path("policies") / "policies.yaml")
+
+    # Optional AI / Ollama
+    ai_enabled: bool = False
+    ollama_base_url: str = "http://host.docker.internal:11434"
+    ollama_model: str = "llama3.2:3b"
+    ollama_guard_model: str = "llama-guard3:1b"
+    ollama_guard_enabled: bool = False
+    ollama_timeout_seconds: float = 15.0
+    ollama_max_retries: int = 1
+    ai_max_input_chars: int = 4000
+    ai_prompt_version: str = "v1.0.0"
+
+    # Optional Redis
+    redis_enabled: bool = False
+    redis_url: str = "redis://localhost:6379/0"
+    rate_limit_requests_per_minute: int = 6000
+    policy_cache_ttl_seconds: int = 60
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()
