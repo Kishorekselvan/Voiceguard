@@ -60,26 +60,24 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 ## Quick Start (One-Command Evaluator Execution)
 
 ### Preconditions
-- **Docker** (Docker Engine / Docker Desktop with BuildKit)
+- **Docker** (Docker Desktop / Docker Engine with BuildKit), **`make`**, and **`bash`** (Git Bash on Windows)
 - **Outbound HTTPS access** (for the hosted Cloudflare AI proxy; deterministic pipeline still succeeds if unreachable)
 - **No Groq API key required**: The hosted Cloudflare proxy holds the provider key (`AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret).
 
 ```bash
 make run
 ```
-*(Or on Windows without `make`: `bash scripts/run_eval.sh`)*
+*(Or on Windows without `make`: `bash scripts/run_eval.sh` — expected result: full stack boots, demo assertions pass, and script exits `0` in ~21s / under 180s.)*
 
 ## AI Review
 
 1. **Hosted Cloudflare AI Proxy by Default**: VoiceGuard uses `https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1` (`AI_PROVIDER=openai_compatible`, `AI_ENABLED=true`, `AI_REQUIRED=false`).
 2. **No Groq API Key Required from Evaluators**: Evaluators can clone and run VoiceGuard immediately with zero private AI credentials.
-3. **Key Custody**: The Groq API key is stored exclusively inside the hosted Cloudflare Worker secret configuration.
-4. **Model Selection**: The proxy selects the hosted contextual and safety models internally.
-5. **Routing & Roles**: Requests with `x-voiceguard-role: guard` (or `guard` in the compatibility model label) route to safety classification (`safe` / `unsafe\nS1..S13`); all other requests route to structured JSON contextual review. `AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret credential.
-6. **Switching to Optional Local Ollama**: Set `AI_PROVIDER=ollama` and start the optional `ai` Compose profile (`docker compose --profile ai up --build`). The default stack never starts Ollama or downloads model weights.
-7. **When AI Is Unavailable**: With `AI_REQUIRED=false`, proxy outages or timeouts record `FAILED` or `TIMEOUT` on `audit_runs` while preserving all deterministic audit results (`COMPLIANT`, `NEEDS_REVIEW`, `NON_COMPLIANT`) and completing with exit code `0`.
-8. **When Free-Tier Quotas Are Exceeded**: HTTP `429` is never retried during the same audit (`AI_MAX_RETRIES=0`); `AIStatus.FAILED` is recorded and deterministic audits still complete.
-9. **Deterministic Invariants**: Deterministic `NON_COMPLIANT` findings are never downgraded, and deterministic `NEEDS_REVIEW` findings are never cleared to `COMPLIANT` by an AI `SAFE` verdict.
+3. **Key Custody & Model Selection**: The Groq API key is stored exclusively inside the hosted Cloudflare Worker secret configuration; the proxy selects the free-tier models server-side (`openai/gpt-oss-20b` for review, `openai/gpt-oss-safeguard-20b` for safety).
+4. **Routing & Roles**: Requests with `x-voiceguard-role: guard` (or `guard` in the compatibility model label) route to safety classification (`safe` / `unsafe\nS1..S13`); all other requests route to structured JSON contextual review. `AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret credential.
+5. **Switching to Optional Local Ollama or Disabling AI**: Set `AI_PROVIDER=ollama` and start the optional `ai` Compose profile (`docker compose --profile ai up --build`; larger download, may exceed 3 minutes). To turn AI off completely, set `AI_ENABLED=false` (which also prevents `AI_REQUIRED=true` from triggering inference).
+6. **When AI Is Unavailable**: With default `AI_REQUIRED=false`, proxy outages, timeouts (`10s`), or `429` rate limits (`AI_MAX_RETRIES=0`) record `FAILED` or `TIMEOUT` on `audit_runs` while preserving all deterministic audit results (`COMPLIANT`, `NEEDS_REVIEW`, `NON_COMPLIANT`) and completing with exit code `0`. Setting `AI_REQUIRED=true` restores fail-closed `INCONCLUSIVE` behaviour.
+7. **Deterministic Invariants**: Deterministic `NON_COMPLIANT` findings are never downgraded, and deterministic `NEEDS_REVIEW` findings are never cleared to `COMPLIANT` by an AI `SAFE` verdict.
 
 ### Development & Testing Commands
 - **Full AI Stack**: `make run-ai` (`docker compose up --build -d --wait`)
@@ -158,15 +156,18 @@ curl.exe -X POST http://127.0.0.1:8000/api/v1/events `
 
 ## Testing & Verification Commands
 
+- **Dependencies**: Dependencies are pinned with hashes in `requirements/*.lock` (`runtime.lock`, `eval.lock`, `dev.lock`, `stt.lock`); these lockfiles are the source of truth, and `Dockerfile` / `Dockerfile.dev` install them with `pip install --require-hashes`.
+- **Verified Counts & Timings**: Unit + invariant: `136 passed, 1 skipped, 4 deselected` (local and offline `--network none` `voiceguard:dev`); integration: `4 passed`; cold `bash scripts/run_eval.sh`: `21s` (proxy up) / `19s` (proxy unreachable), exit `0`.
+
 ```powershell
 # Lint check
-.\.venv\Scripts\python.exe -m ruff check src tests datasets scripts benchmarks migrations
+.\.venv\Scripts\python.exe -m ruff check src tests scripts benchmarks
 
 # Unit + system invariant tests (no Docker required)
-.\.venv\Scripts\python.exe -m pytest tests/unit tests/invariants -v
+.\.venv\Scripts\python.exe -m pytest -m "not integration" -q
 
 # Live PostgreSQL + Kafka KRaft integration tests (requires running Docker stack)
-.\.venv\Scripts\python.exe -m pytest tests/integration -v
+.\.venv\Scripts\python.exe -m pytest tests/integration -q
 ```
 
 ---

@@ -1,40 +1,54 @@
 Branch: feat/voiceguard-evaluator-optimization
-Commit: 4e72d4e643ae48f4af73fdef847a5098996ceb71
+Commit: 53a46cc158cc01a39465afc92b10194e196e8cde
 AI Mode: Hosted Cloudflare AI Proxy (AI_PROVIDER=openai_compatible, AI_REQUIRED=false; optional local Ollama under profile ai)
-Tests: 136 passed, 1 skipped (unit+invariants offline) | Cold Run: 21s (proxy up), 19s (proxy unreachable)
+Tests: 136 passed, 1 skipped (unit+invariants offline); 4 passed (integration) | Cold Run: 21s (proxy up), 19s (proxy unreachable)
 
 # VoiceGuard Technical Submission
 
 - **Repository**: https://github.com/Kishorekselvan/Voiceguard
-- **Branch / Base SHA**: `feat/voiceguard-evaluator-optimization` (code commit `4e72d4e643ae48f4af73fdef847a5098996ceb71`)
+- **Branch / Target Commit Hash**: `feat/voiceguard-evaluator-optimization` (`53a46cc158cc01a39465afc92b10194e196e8cde`)
 
 ## 1. Problem Definition
 Autonomous voice agents handling regulated financial workflows risk exposing sensitive customer data (`P01`), soliciting OTPs/credentials (`P02`), bypassing identity verification (`P03`), making unauthorized guarantees (`P04`), coercing callers (`P05`), misrepresenting terms (`P06`), or refusing escalation (`P07`). Manual QA cannot audit 100% of calls, while naive LLM-only checks fail open on outages or hallucinate evidence. All seven policies (`P01`–`P07`, bundle `2026.12.04-v4`, `approved_by_yubi: false`) are prototype assumptions, not confirmed Yubi internal policies.
 
 ## 2. Solution Approach with Use Case
-VoiceGuard provides an event-driven hybrid compliance platform for lending/collections voice agents. Every transcript turn passes deterministic rules first, escalating ambiguous turns to the **hosted Cloudflare AI proxy** (`https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1`, `AI_PROVIDER=openai_compatible`, `AI_ENABLED=true`, `AI_REQUIRED=false`) using public header `x-voiceguard-token: voiceguard-eval`. The proxy holds the Groq API key exclusively in Worker secrets and routes contextual JSON review and safety classification (`x-voiceguard-role: guard`) internally—so evaluators run `make run` / `bash scripts/run_eval.sh` with zero private AI credentials. Optional local Ollama (`AI_PROVIDER=ollama`) remains behind Docker Compose `profiles: ["ai"]` (`ollama`, `ollama-init`).
+VoiceGuard audits a lending/collections voice agent whose calls must be checked for privacy leaks, abusive language, and misinformation before a human reviews them.
+
+1. A call transcript turn (or audio via optional STT) is submitted to `POST /api/v1/events`.
+2. FastAPI validates and atomically persists `transcript_events` and `outbox_events` in PostgreSQL 16; `outbox_publisher.py` publishes to Kafka (KRaft) so audits survive restarts.
+3. `worker.py` runs deterministic `P01`–`P07` rules first, flagging clear violations with exact offsets and evidence.
+4. Ambiguous turns go to `ai_worker.py` (`AIReviewTask`) for contextual review (`openai/gpt-oss-20b`) and safety classification (`openai/gpt-oss-safeguard-20b`) via the hosted Cloudflare proxy (`https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1`, header `x-voiceguard-token: voiceguard-eval`, no evaluator key needed).
+5. `aggregate_decision` combines rules and AI under safety invariants (AI can escalate, never downgrade).
+6. Each call receives `COMPLIANT`, `NEEDS_REVIEW`, `NON_COMPLIANT`, or `INCONCLUSIVE` with redacted evidence.
+7. Reviewers inspect masked timelines and resolve `NEEDS_REVIEW` findings via the API/dashboard.
+
+**Decision trade-offs:**
+- **Rules first, AI second** — deterministic and explainable — AI only sees ambiguous turns.
+- **Best-effort AI (`AI_REQUIRED=false`)** — runs never fail when a free AI tier is down — AI-only signals may be absent (status recorded; `AI_REQUIRED=true` restores fail-closed).
+- **Hosted proxy instead of shipping a key** — public repo cannot hold secrets — depends on a free Cloudflare Worker.
+- **Kafka + transactional outbox** — no lost or duplicate audits — more moving parts at startup.
+- **Ollama optional, not default** — meets the 3-minute one-command run — local AI requires a large download.
 
 ## 3. User Interface Design
-The `frontend/` React 18 + TypeScript reviewer dashboard displays pipeline health, AI queue depth, provider readiness (`GET /api/v1/monitoring/ai` checks proxy `/health` with a 3s timeout without failing overall `/ready` when `AI_REQUIRED=false`), paginated call lists, and masked turn-by-turn audit timelines (`GET /api/v1/calls/{call_id}/audit`) where card numbers, OTPs, emails, and phones are redacted while preserving exact character offsets. Reviewers resolve `NEEDS_REVIEW` findings via `POST /api/v1/calls/{call_id}/reviews/resolve`.
+The `frontend/` React 18 + TypeScript reviewer dashboard displays pipeline health, AI queue depth, provider readiness (`GET /api/v1/monitoring/ai` checks proxy `/health` with a 3s timeout without failing `/ready` when `AI_REQUIRED=false`), paginated call lists, and masked turn-by-turn audit timelines where sensitive tokens are redacted while preserving exact offsets.
 
 ## 4. System Architecture and Technical Approach
-- **Durable Intake & Outbox**: FastAPI (`POST /api/v1/events`) validates payloads, computes SHA-256 `payload_hash`, serializes first-time `calls` (`ON CONFLICT DO NOTHING` + `FOR UPDATE`), and atomically writes `transcript_events` and `outbox_events`. Leased `outbox_publisher.py` publishes to `apache/kafka-native:3.9.0`.
-- **Three-Phase Workers**: `worker.py` and `ai_worker.py` execute deterministic `P01`–`P07` rules (`engine.py`), release DB locks, call the configured AI provider (`openai_compatible` or `ollama` in `ollama_client.py` with `httpx.MockTransport` testability, `AI_TIMEOUT_SECONDS=10`, `AI_MAX_RETRIES=0`), commit results under `Call.audit_generation`, and commit Kafka offsets via `consumer.commit_message(msg)`.
-- **Supply Chain & Packaging**: Multi-stage `Dockerfile` pins `python:3.14-slim` by digest, installs `requirements/runtime.lock` via `pip install --require-hashes` (no Ollama/Llama weights in the default stack), runs as non-root `voiceguard`, and isolates optional STT (`faster-whisper`).
+- **Durable Intake & Outbox**: FastAPI computes SHA-256 `payload_hash`, serializes `calls`, and atomically writes `transcript_events` + `outbox_events` to PostgreSQL 16; `outbox_publisher.py` publishes to `apache/kafka-native:3.9.0`.
+- **Three-Phase Workers**: `worker.py` and `ai_worker.py` run deterministic rules, release DB locks, call `openai_compatible` or `ollama` (`ollama_client.py`, `AI_TIMEOUT_SECONDS=10`, `AI_MAX_RETRIES=0`), commit under `Call.audit_generation`, and commit Kafka offsets via `consumer.commit_message(msg)`.
+- **Supply Chain & Packaging**: `Dockerfile` pins `python:3.14-slim` by digest, installs hash-pinned `requirements/*.lock` via `pip install --require-hashes`, and runs as non-root `voiceguard`.
 
 ## 5. Invariants, Concurrency and Edge Conditions
-- **Best-Effort & Fail-Closed Modes**: `AI_ENABLED` is the master switch (`AI_REQUIRED=true` cannot activate disabled AI). With default `AI_REQUIRED=false`, AI `FAILED`, `TIMEOUT`, `INCONCLUSIVE`, or `429` rate limits preserve deterministic outcomes (`COMPLIANT`, `NEEDS_REVIEW`, `NON_COMPLIANT`) and record `ai_status`. With `AI_REQUIRED=true`, failures fail closed to `INCONCLUSIVE`. `NON_COMPLIANT` is never downgraded; deterministic `NEEDS_REVIEW` is never cleared to `COMPLIANT`.
-- **Adversarial & Evidence Guards**: `ContextBuilder` masks PII, strips prompt-injection directives, and excludes future turns. `validate_llm_result` rejects fabricated quotes or unknown policies. `run_demo.py` normalizes evidence with `redact_sensitive_text()` (e.g., `[REDACTED_CARD]`).
-- **Concurrency & Ordering**: Duplicate `event_id` returns `202`; `(call_id, sequence_number)` conflicts return `409`; out-of-order turns wait/retry without advancing `last_processed_sequence`; malformed Kafka payloads route to DLQ (`events_dlq=0`).
+- **Safety & Best-Effort Invariants**: `AI_ENABLED` is the master switch. With `AI_REQUIRED=false`, `FAILED`/`TIMEOUT`/`INCONCLUSIVE`/`429` preserve deterministic outcomes; `NON_COMPLIANT` is never downgraded and deterministic `NEEDS_REVIEW` is never cleared to `COMPLIANT`.
+- **Adversarial & Ordering Guards**: `ContextBuilder` masks PII, strips prompt injections, and excludes future turns; `validate_llm_result` rejects fabricated quotes. Duplicate `event_id` returns `202`; `(call_id, sequence_number)` conflicts return `409`; malformed payloads route to DLQ (`events_dlq=0`).
 
 ## 6. Empirical Benchmarks and Performance Metrics
-Measured on Windows 11 (`bash scripts/run_eval.sh`, isolated Compose without `ai` profile):
-- **Live Proxy Run**: **`21s`** script total (**`31.79s`** PowerShell wall time), exit `0`; `call-demo-review-005` (`demo-c5-e1`) executed live proxy inference (`model=openai/gpt-oss-20b`, `ai_status=VIOLATION_SUSPECTED`, `guard_status=SAFE`, `latency_ms=1153.74`), `events_dlq=0`.
-- **Unreachable Proxy Run** (`AI_API_BASE_URL=http://127.0.0.1:9/v1`): **`19s`** script total (**`29.19s`** PowerShell wall time), exit `0`; `demo-c5-e1` recorded `ai_status=FAILED` while preserving `call-demo-review-005` as `NEEDS_REVIEW` and all deterministic findings, `events_dlq=0`.
-- **Verification**: `ruff check src tests scripts benchmarks` (`All checks passed!`), local `pytest -m "not integration" -q` (`136 passed, 1 skipped, 4 deselected`), and offline Docker `voiceguard:dev` (`--network none`) `pytest -m "not integration" -q` (`136 passed, 1 skipped, 4 deselected`).
+Measured on Windows 11 (`bash scripts/run_eval.sh` / isolated Compose without `ai` profile):
+- **Live Proxy Run**: **`21s`** script total (**`31.79s`** wall time pre-pin; **`21s`** / **`32.41s`** wall time after digest pinning), exit `0`; `demo-c5-e1` executed live proxy inference (`model=openai/gpt-oss-20b`, `ai_status=VIOLATION_SUSPECTED`, `guard_status=SAFE`, `latency_ms=1153.74`), `events_dlq=0`.
+- **Unreachable Proxy Run** (`AI_API_BASE_URL=http://127.0.0.1:9/v1`): **`19s`** script total (**`29.19s`** wall time), exit `0`; `demo-c5-e1` recorded `ai_status=FAILED` while preserving `call-demo-review-005` as `NEEDS_REVIEW`, `events_dlq=0`.
+- **Verification**: `ruff check src tests scripts benchmarks` (`All checks passed!`), unit + invariant `pytest -m "not integration" -q` (`136 passed, 1 skipped, 4 deselected` both locally and inside `--network none` `voiceguard:dev`), and integration `pytest tests/integration -q` (`4 passed`).
 
-## 7. Trade-Off Analysis and Scalability Limits
-The hosted Cloudflare AI proxy removes multi-gigabyte local Ollama startup from the default path while keeping evaluator setup zero-credential. Proxy free-tier quotas (1,000 req/day per model; 2,000 TPM safety) cap sustained hybrid throughput, and single-broker Kafka (`RF=1`) / single-instance PostgreSQL remain non-HA.
-
-## 8. AI Assistance Audit Log
-Antigravity IDE coding agent assisted with integrating the Cloudflare proxy transport, best-effort aggregation, test updates, and verification; all checks and timed runs were executed locally in this session.
+## 7. AI Assistance Audit Log
+- **Tools used**: Antigravity IDE coding agent (Gemini).
+- **Used for**: Readiness review, timing measurements, Cloudflare proxy integration, provider refactor, tests, and docs.
+- **Verified by hand / tests**: Every change gated by `ruff check`, `pytest -m "not integration" -q` (local and `--network none` Docker), `pytest tests/integration -q`, and timed `bash scripts/run_eval.sh` runs.
+- **Rejected / corrected**: Earlier drafts put direct Groq config in `.env`; rejected so no Groq API key is ever needed or committed, and replaced with the key-holding proxy. Test counts and timings were re-run before recording.
