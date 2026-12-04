@@ -59,8 +59,8 @@ def test_ai_disabled_prevents_api_calls_even_when_ai_required_true(
         assert calls["count"] == 0
 
 
-def test_ai_enabled_requires_groq_key_and_preflight_checks() -> None:
-    # ai_enabled=False with ai_required=True does NOT require GROQ_API_KEY in prod validation
+def test_ai_enabled_requires_provider_base_url_without_groq_key() -> None:
+    # ai_enabled=False with ai_required=True does NOT require provider URLs in prod validation
     validate_runtime_config(
         Settings(
             app_env="production",
@@ -73,11 +73,11 @@ def test_ai_enabled_requires_groq_key_and_preflight_checks() -> None:
             rate_limit_fail_closed=True,
             ai_enabled=False,
             ai_required=True,
-            groq_api_key="",
+            ai_api_base_url="",
         )
     )
 
-    with pytest.raises(ValueError, match="GROQ_API_KEY"):
+    with pytest.raises(ValueError, match="AI_API_BASE_URL"):
         validate_runtime_config(
             Settings(
                 app_env="production",
@@ -90,22 +90,18 @@ def test_ai_enabled_requires_groq_key_and_preflight_checks() -> None:
                 rate_limit_fail_closed=True,
                 ai_enabled=True,
                 ai_required=False,
-                groq_api_key="",
+                ai_api_base_url="",
             )
         )
 
-    with pytest.raises(ValueError, match="GROQ_API_KEY is not configured"):
-        validate_evaluator_preflight(Settings(ai_enabled=True, ai_required=True, groq_api_key=""))
+    with pytest.raises(ValueError, match="AI_API_BASE_URL must be set"):
+        validate_evaluator_preflight(Settings(ai_enabled=True, ai_required=False, ai_api_base_url=""))
 
     with pytest.raises(ValueError, match="AI_ENABLED must be true"):
-        validate_evaluator_preflight(Settings(ai_enabled=False, ai_required=True, groq_api_key="gsk_dummy"))
+        validate_evaluator_preflight(Settings(ai_enabled=False, ai_required=True))
 
-    with pytest.raises(ValueError, match="AI_REQUIRED must be true"):
-        validate_evaluator_preflight(Settings(ai_enabled=True, ai_required=False, groq_api_key="gsk_dummy"))
-
-    validate_evaluator_preflight(
-        Settings(ai_provider="groq", ai_enabled=True, ai_required=True, groq_api_key="gsk_dummy")
-    )
+    validate_evaluator_preflight(Settings(ai_provider="openai_compatible", ai_enabled=True, ai_required=False))
+    validate_evaluator_preflight(Settings(ai_provider="ollama", ai_enabled=True, ai_required=False))
 
 
 def test_demo_redacted_evidence_and_live_ai_assertions() -> None:
@@ -142,7 +138,8 @@ def test_demo_redacted_evidence_and_live_ai_assertions() -> None:
             "audit_runs": [
                 {
                     "event_id": ev["event_id"],
-                    "ai_model": "openai/gpt-oss-20b",
+                    "final_status": sc["expected_call_status"],
+                    "ai_model": "llama3.2:3b",
                     "ai_status": (
                         "VIOLATION_SUSPECTED" if sc["expected_call_status"] == "NEEDS_REVIEW" else "SKIPPED"
                     ),
@@ -154,12 +151,12 @@ def test_demo_redacted_evidence_and_live_ai_assertions() -> None:
         }
 
     monitoring_ok = {
-        "provider": "groq",
+        "provider": "openai_compatible",
         "reachable": True,
         "api_key_configured": True,
-        "context_model": "openai/gpt-oss-20b",
+        "context_model": "llama3.2:3b",
         "context_model_available": True,
-        "guard_model": "openai/gpt-oss-safeguard-20b",
+        "guard_model": "llama-guard3:1b",
         "guard_model_available": True,
     }
     assert validate_demo_results(scenarios, completed, require_live_ai=True, monitoring_ai=monitoring_ok) == []

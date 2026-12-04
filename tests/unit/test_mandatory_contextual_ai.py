@@ -75,7 +75,6 @@ def _settings(**overrides) -> Settings:
         api_workflow_token="workflow-secret-token-1234",
         ai_required=True,
         ai_enabled=True,
-        groq_api_key="gsk_test_dummy_key",
         guard_required_for_safety=True,
         groq_guard_enabled=True,
         groq_max_retries=1,
@@ -223,18 +222,17 @@ def test_scenario_3_llama_guard_category_mapping_and_readiness() -> None:
     cfg = _settings()
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("/models"):
+        if req.url.path.endswith("/health"):
             return httpx.Response(
                 200,
                 json={
-                    "data": [
-                        {"id": "openai/gpt-oss-20b"},
-                        {"id": "openai/gpt-oss-safeguard-20b"},
-                    ]
+                    "status": "ok",
+                    "key_configured": True,
+                    "context_model": "llama3.2:3b",
+                    "guard_model": "llama-guard3:1b",
                 },
             )
-        body = json.loads(req.content.decode())
-        if body.get("model") == cfg.groq_guard_model:
+        if req.headers.get("x-voiceguard-role") == "guard":
             return httpx.Response(200, json={"choices": [{"message": {"content": "unsafe\nS1"}}]})
         return httpx.Response(200, json={"choices": [{"message": {"content": "safe"}}]})
 

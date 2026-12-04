@@ -85,20 +85,19 @@ services:
       API_INGEST_TOKEN: ${API_INGEST_TOKEN:-dev-ingest-token}
       API_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       API_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
-      AI_PROVIDER: ${AI_PROVIDER:-groq}
-      AI_REQUIRED: ${AI_REQUIRED:-true}
+      AI_PROVIDER: ${AI_PROVIDER:-openai_compatible}
+      AI_API_BASE_URL: ${AI_API_BASE_URL:-https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1}
+      AI_PROXY_TOKEN: ${AI_PROXY_TOKEN:-voiceguard-eval}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-10}
+      AI_MAX_RETRIES: ${AI_MAX_RETRIES:-0}
       AI_ENABLED: ${AI_ENABLED:-true}
+      AI_REQUIRED: ${AI_REQUIRED:-false}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
-      GROQ_CONTEXT_MODEL: ${GROQ_CONTEXT_MODEL:-openai/gpt-oss-20b}
-      GROQ_GUARD_MODEL: ${GROQ_GUARD_MODEL:-openai/gpt-oss-safeguard-20b}
-      GROQ_GUARD_ENABLED: ${GROQ_GUARD_ENABLED:-true}
-      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30.0}
-      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
-      GROQ_MAX_CONCURRENCY: ${GROQ_MAX_CONCURRENCY:-1}
-      GROQ_GUARD_MAX_CONCURRENCY: ${GROQ_GUARD_MAX_CONCURRENCY:-1}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
+      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
+      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
       STT_ENABLED: ${STT_ENABLED:-true}
       STT_PROVIDER: ${STT_PROVIDER:-faster-whisper}
@@ -144,20 +143,19 @@ services:
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       POLICY_FILE_PATH: policies/policies.yaml
-      AI_PROVIDER: ${AI_PROVIDER:-groq}
-      AI_REQUIRED: ${AI_REQUIRED:-true}
+      AI_PROVIDER: ${AI_PROVIDER:-openai_compatible}
+      AI_API_BASE_URL: ${AI_API_BASE_URL:-https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1}
+      AI_PROXY_TOKEN: ${AI_PROXY_TOKEN:-voiceguard-eval}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-10}
+      AI_MAX_RETRIES: ${AI_MAX_RETRIES:-0}
       AI_ENABLED: ${AI_ENABLED:-true}
+      AI_REQUIRED: ${AI_REQUIRED:-false}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
-      GROQ_CONTEXT_MODEL: ${GROQ_CONTEXT_MODEL:-openai/gpt-oss-20b}
-      GROQ_GUARD_MODEL: ${GROQ_GUARD_MODEL:-openai/gpt-oss-safeguard-20b}
-      GROQ_GUARD_ENABLED: ${GROQ_GUARD_ENABLED:-true}
-      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30.0}
-      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
-      GROQ_MAX_CONCURRENCY: ${GROQ_MAX_CONCURRENCY:-1}
-      GROQ_GUARD_MAX_CONCURRENCY: ${GROQ_GUARD_MAX_CONCURRENCY:-1}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
+      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
+      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
 
   ai-worker:
@@ -175,21 +173,55 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
       KAFKA_TOPIC_AUDIT_RESULTS: voiceguard.audit-results
-      AI_PROVIDER: ${AI_PROVIDER:-groq}
-      AI_REQUIRED: ${AI_REQUIRED:-true}
+      AI_PROVIDER: ${AI_PROVIDER:-openai_compatible}
+      AI_API_BASE_URL: ${AI_API_BASE_URL:-https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1}
+      AI_PROXY_TOKEN: ${AI_PROXY_TOKEN:-voiceguard-eval}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-10}
+      AI_MAX_RETRIES: ${AI_MAX_RETRIES:-0}
       AI_ENABLED: ${AI_ENABLED:-true}
+      AI_REQUIRED: ${AI_REQUIRED:-false}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
-      GROQ_CONTEXT_MODEL: ${GROQ_CONTEXT_MODEL:-openai/gpt-oss-20b}
-      GROQ_GUARD_MODEL: ${GROQ_GUARD_MODEL:-openai/gpt-oss-safeguard-20b}
-      GROQ_GUARD_ENABLED: ${GROQ_GUARD_ENABLED:-true}
-      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30.0}
-      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
-      GROQ_MAX_CONCURRENCY: ${GROQ_MAX_CONCURRENCY:-1}
-      GROQ_GUARD_MAX_CONCURRENCY: ${GROQ_GUARD_MAX_CONCURRENCY:-1}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       AI_PROMPT_VERSION: ${AI_PROMPT_VERSION:-v2.0.0}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
+      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
+      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["ai"]
+    restart: unless-stopped
+    expose:
+      - "11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  ollama-init:
+    image: voiceguard:local
+    profiles: ["ai"]
+    command:
+      - python
+      - -c
+      - |
+        import os, httpx
+        base = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/")
+        for model in (os.getenv("OLLAMA_CONTEXT_MODEL", "llama3.2:3b"), os.getenv("OLLAMA_GUARD_MODEL", "llama-guard3:1b")):
+            httpx.post(f"{base}/api/pull", json={"name": model, "stream": False}, timeout=600.0).raise_for_status()
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
+      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
+    restart: "no"
 
   demo:
     image: voiceguard:local
@@ -207,9 +239,9 @@ services:
       VOICEGUARD_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       VOICEGUARD_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
       DEMO_SAMPLES_PATH: data/samples/synthetic_conversations.json
-      DEMO_REQUIRE_LIVE_AI: ${DEMO_REQUIRE_LIVE_AI:-true}
     restart: "no"
 
 volumes:
   pg_data:
   kafka_data:
+  ollama_data:

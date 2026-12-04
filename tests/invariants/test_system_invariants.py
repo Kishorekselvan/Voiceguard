@@ -192,7 +192,6 @@ def test_invariant_6_and_7_llm_cannot_override_critical_or_fail_to_compliant(
     safe_cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=True,
-        groq_api_key="gsk_test_dummy_key",
         groq_guard_enabled=False,
         groq_max_retries=0,
     )

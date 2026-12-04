@@ -37,3 +37,4 @@ benchmarks/reports/*.html
 !benchmarks/reports/.gitkeep
 pgdata/
 kafka_data/
+*.zip

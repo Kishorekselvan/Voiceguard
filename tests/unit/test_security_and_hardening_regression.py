@@ -281,10 +281,10 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=True,
-        groq_api_key="gsk_test_dummy_key",
-        groq_guard_enabled=False,
+        ai_required=True,
+        ai_guard_enabled=False,
         guard_required_for_safety=False,
-        groq_max_retries=0,
+        ai_max_retries=0,
         ai_max_input_chars=120,
     )
     safe_t = httpx.MockTransport(
@@ -365,9 +365,9 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     guard_cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=True,
-        groq_api_key="gsk_test_dummy_key",
-        groq_guard_enabled=True,
-        groq_max_retries=0,
+        ai_required=True,
+        ai_guard_enabled=True,
+        ai_max_retries=0,
     )
     det_clean = evaluate_event_deterministically(_turn(1, Speaker.AGENT, "Hello."), [], policy_bundle)
     unsafe_guard_t = httpx.MockTransport(
@@ -378,7 +378,7 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
                     {
                         "message": {
                             "content": "unsafe\nS1"
-                            if "safeguard" in req.content.decode()
+                            if req.headers.get("x-voiceguard-role") == "guard"
                             else json.dumps(
                                 {"verdict": "SAFE", "confidence": 0.9, "policy_id": None, "rationale": "ok"}
                             )
@@ -390,13 +390,13 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     )
     llm_g = OllamaAuditClient(guard_cfg, transport=unsafe_guard_t).evaluate_ambiguous_turn("agent", "Hello.", [])
     assert llm_g.guard_status == "UNSAFE"
-    st_g, _ = aggregate_decision(det_clean, llm_g, guard_enabled=True)
+    st_g, _ = aggregate_decision(det_clean, llm_g, guard_enabled=True, ai_required=True)
     assert st_g == AuditStatus.NEEDS_REVIEW
 
     fail_guard_t = httpx.MockTransport(
         lambda req: (
             (_ for _ in ()).throw(httpx.ReadTimeout("t"))
-            if "safeguard" in req.content.decode()
+            if req.headers.get("x-voiceguard-role") == "guard"
             else httpx.Response(
                 200,
                 json={
@@ -415,7 +415,7 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     )
     llm_gf = OllamaAuditClient(guard_cfg, transport=fail_guard_t).evaluate_ambiguous_turn("agent", "Hello.", [])
     assert llm_gf.guard_status == "TIMEOUT"
-    st_gf, _ = aggregate_decision(det_clean, llm_gf, guard_enabled=True)
+    st_gf, _ = aggregate_decision(det_clean, llm_gf, guard_enabled=True, ai_required=True)
     assert st_gf == AuditStatus.INCONCLUSIVE
 
 

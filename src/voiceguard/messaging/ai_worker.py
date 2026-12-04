@@ -3,6 +3,7 @@
 import signal
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -240,8 +241,14 @@ def process_ai_review_task(
         session.commit()
         return task_final
 
+    guard_on = (
+        settings.ollama_guard_enabled if settings.ai_provider == "ollama" else settings.ai_guard_enabled
+    )
     final_status, ai_status = aggregate_decision(
-        det_result, validated_llm, guard_enabled=settings.groq_guard_enabled
+        det_result,
+        validated_llm,
+        guard_enabled=guard_on,
+        ai_required=settings.ai_required,
     )
     task_final.contextual_verdict = (
         validated_llm.payload.verdict if validated_llm.payload else validated_llm.ai_status.value
@@ -317,6 +324,8 @@ def run_ai_worker_loop(
     session_factory: sessionmaker[Session],
     producer: MessageProducer,
     settings: Settings,
+    consumer: Any = None,
+    max_iterations: int | None = None,
 ) -> None:
     """Continuously consume voiceguard.ai-review and drain due AIReviewTask items."""
     running = True
@@ -328,15 +337,18 @@ def run_ai_worker_loop(
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
-    consumer = ConfluentKafkaConsumer(
-        bootstrap_servers=settings.kafka_bootstrap_servers,
-        group_id=f"{settings.kafka_consumer_group}-ai",
-        topics=[settings.kafka_topic_ai_review],
-    )
+    if consumer is None:
+        consumer = ConfluentKafkaConsumer(
+            bootstrap_servers=settings.kafka_bootstrap_servers,
+            group_id=f"{settings.kafka_consumer_group}-ai",
+            topics=[settings.kafka_topic_ai_review],
+        )
     llm_client = GroqAuditClient(settings)
     logger.info("Starting VoiceGuard AI review worker loop")
+    iterations = 0
     try:
-        while running:
+        while running and (max_iterations is None or iterations < max_iterations):
+            iterations += 1
             msg = consumer.poll_message(timeout_seconds=0.5)
             if msg is not None and isinstance(msg.value, dict):
                 try:
@@ -353,9 +365,9 @@ def run_ai_worker_loop(
                 except Exception as exc:  # noqa: BLE001
                     logger.error("AI worker message error", extra={"extra_data": {"error": str(exc)}})
                 finally:
-                    consumer.commit(msg)
+                    consumer.commit_message(msg)
             elif msg is not None:
-                consumer.commit(msg)
+                consumer.commit_message(msg)
             else:
                 with session_factory() as session:
                     publish_pending_ai_review_tasks(session, producer, settings)

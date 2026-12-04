@@ -32,7 +32,7 @@ from voiceguard.ingestion.service import (
     ingest_workflow_event,
     resolve_call_reviews,
 )
-from voiceguard.llm.groq_client import check_ai_readiness
+from voiceguard.llm.ollama_client import check_ai_provider_readiness
 from voiceguard.messaging.outbox_publisher import recover_outbox_events
 from voiceguard.observability.logging import redact_sensitive_text
 from voiceguard.observability.metrics import collect_metrics
@@ -159,6 +159,8 @@ def ready(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
         "policy_count": len(bundle.policies),
         "kafka_enabled": settings.kafka_enabled,
         "ai_enabled": settings.ai_enabled,
+        "ai_required": settings.ai_required,
+        "ai_provider": settings.ai_provider,
         "auth_enabled": settings.auth_enabled,
         "redis_connected": redis_connected,
     }
@@ -441,7 +443,7 @@ def get_ai_monitoring(
     _role: str = Depends(require_reviewer_auth),
 ) -> dict[str, object]:
     """Check AI provider connectivity, configured models, and task queue metrics for monitoring."""
-    readiness = check_ai_readiness(request.app.state.settings)
+    readiness = check_ai_provider_readiness(request.app.state.settings)
     metrics = collect_metrics(db)
     readiness.update(
         {

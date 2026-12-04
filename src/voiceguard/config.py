@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -59,11 +60,36 @@ class Settings(BaseSettings):
     # Policies
     policy_file_path: str = str(Path("policies") / "policies.yaml")
 
-    # Mandatory Contextual AI / Groq Cloud API
-    ai_provider: str = "groq"
+    # AI Review (Hosted Cloudflare AI Proxy by default; optional local Ollama)
+    ai_provider: Literal["openai_compatible", "ollama"] = "openai_compatible"
+    ai_api_base_url: str = "https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1"
+    ai_proxy_token: str = "voiceguard-eval"
+    ai_timeout_seconds: float = 10.0
+    ai_max_retries: int = 0
+    ai_enabled: bool = True
     ai_required: bool = False
-    ai_enabled: bool = False
     guard_required_for_safety: bool = True
+    ai_guard_enabled: bool = True
+    ai_max_concurrency: int = 1
+    ai_guard_max_concurrency: int = 1
+    ai_context_model: str = "llama3.2:3b"
+    ai_guard_model: str = "llama-guard3:1b"
+    ai_max_input_chars: int = 4000
+    ai_max_context_turns: int = 12
+    ai_queue_max_pending: int = 500
+    ai_prompt_version: str = "v2.0.0"
+
+    # Optional Local Ollama Settings (when AI_PROVIDER=ollama)
+    ollama_base_url: str = "http://ollama:11434"
+    ollama_model: str = "llama3.2:3b"
+    ollama_context_model: str = "llama3.2:3b"
+    ollama_guard_model: str = "llama-guard3:1b"
+    ollama_guard_enabled: bool = True
+    ollama_timeout_seconds: float = 15.0
+    ollama_max_retries: int = 1
+    ollama_max_concurrency: int = 2
+
+    # Transition fields retained until Phase 2 transport unification
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_context_model: str = "openai/gpt-oss-20b"
@@ -77,10 +103,6 @@ class Settings(BaseSettings):
     groq_guard_max_completion_tokens: int = 1024
     groq_retry_base_seconds: float = 1.0
     groq_retry_max_seconds: float = 15.0
-    ai_max_input_chars: int = 4000
-    ai_max_context_turns: int = 12
-    ai_queue_max_pending: int = 500
-    ai_prompt_version: str = "v2.0.0"
 
     # Optional Redis / Rate Limiting
     redis_enabled: bool = False
@@ -148,9 +170,14 @@ def validate_runtime_config(settings: Settings) -> None:
     if settings.redis_required and not settings.redis_enabled:
         raise ValueError("Production configuration has REDIS_REQUIRED=true but REDIS_ENABLED=false.")
 
-    if settings.ai_enabled and settings.ai_provider.lower() == "groq":
-        if not settings.groq_api_key or not settings.groq_api_key.strip():
-            raise ValueError("Production configuration requires GROQ_API_KEY when Groq AI is enabled.")
+    if settings.ai_enabled and settings.ai_provider == "openai_compatible":
+        if not settings.ai_api_base_url or not settings.ai_api_base_url.strip():
+            raise ValueError(
+                "Production configuration requires AI_API_BASE_URL when AI_PROVIDER=openai_compatible."
+            )
+    elif settings.ai_enabled and settings.ai_provider == "ollama":
+        if not settings.ollama_base_url or not settings.ollama_base_url.strip():
+            raise ValueError("Production configuration requires OLLAMA_BASE_URL when AI_PROVIDER=ollama.")
 
     if settings.rate_limit_requests_per_minute > 0 and (
         not settings.redis_enabled or not settings.rate_limit_fail_closed
@@ -162,15 +189,17 @@ def validate_runtime_config(settings: Settings) -> None:
 
 
 def validate_evaluator_preflight(settings: Settings) -> None:
-    """Validate that mandatory live Groq evaluation prerequisites are explicitly enabled and configured."""
+    """Validate that AI evaluation prerequisites are configured without requiring private Groq keys."""
     if not settings.ai_enabled:
         raise ValueError("Evaluator preflight failed: AI_ENABLED must be true.")
-    if not settings.ai_required:
-        raise ValueError("Evaluator preflight failed: AI_REQUIRED must be true.")
-    if settings.ai_provider.lower() != "groq":
-        raise ValueError(f"Evaluator preflight failed: AI_PROVIDER must be 'groq', got {settings.ai_provider!r}.")
-    if not (settings.groq_api_key or "").strip():
-        raise ValueError("Evaluator preflight failed: GROQ_API_KEY is not configured.")
+    if settings.ai_provider == "openai_compatible":
+        if not (settings.ai_api_base_url or "").strip():
+            raise ValueError("Evaluator preflight failed: AI_API_BASE_URL must be set.")
+    elif settings.ai_provider == "ollama":
+        if not (settings.ollama_base_url or "").strip():
+            raise ValueError("Evaluator preflight failed: OLLAMA_BASE_URL must be set.")
+    else:
+        raise ValueError(f"Evaluator preflight failed: unsupported AI_PROVIDER {settings.ai_provider!r}.")
 
 
 @lru_cache(maxsize=1)

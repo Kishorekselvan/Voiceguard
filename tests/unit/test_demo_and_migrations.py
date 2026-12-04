@@ -41,7 +41,10 @@ def test_demo_validator_catches_intentional_mismatches() -> None:
                 "status": sc["expected_call_status"],
                 "last_processed_sequence": len(sc["events"]),
             },
-            "audit_runs": [{"event_id": ev["event_id"]} for ev in sc["events"]],
+            "audit_runs": [
+                {"event_id": ev["event_id"], "final_status": sc["expected_call_status"]}
+                for ev in sc["events"]
+            ],
             "violations": viols,
         }
 

@@ -12,16 +12,12 @@ from voiceguard.schemas.events import AIStatus
 def _ai_settings(enabled: bool = True) -> Settings:
     return Settings(
         database_url="sqlite+pysqlite:///:memory:",
-        ai_provider="groq",
+        ai_provider="openai_compatible",
         ai_enabled=enabled,
         ai_required=enabled,
-        groq_api_key="gsk_test_dummy_key",
-        groq_context_model="openai/gpt-oss-20b",
-        groq_guard_model="openai/gpt-oss-safeguard-20b",
-        groq_guard_enabled=False,
-        groq_max_retries=1,
-        groq_retry_base_seconds=0.01,
-        groq_timeout_seconds=2.0,
+        ai_guard_enabled=False,
+        ai_max_retries=1,
+        ai_timeout_seconds=2.0,
     )
 
 
@@ -62,7 +58,7 @@ def test_llm_valid_structured_json_response() -> None:
     assert res.ai_status == AIStatus.VIOLATION_SUSPECTED
     assert res.payload is not None
     assert res.payload.policy_id == "P04"
-    assert res.model == "openai/gpt-oss-20b"
+    assert res.model == "llama3.2:3b"
 
 
 def test_llm_malformed_json_returns_inconclusive() -> None:

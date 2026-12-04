@@ -27,11 +27,10 @@ def _run_case(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=ai_enabled,
         ai_required=ai_enabled,
-        groq_api_key="gsk_test_dummy_key",
-        groq_guard_enabled=False,
+        ai_guard_enabled=False,
         guard_required_for_safety=False,
-        groq_max_retries=0,
-        groq_timeout_seconds=1.0,
+        ai_max_retries=0,
+        ai_timeout_seconds=1.0,
     )
     ev = TranscriptEventIn(
         event_id=event_id,

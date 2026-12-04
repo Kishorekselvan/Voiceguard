@@ -166,10 +166,19 @@ class OfflineEvaluationRunner:
                 policy_versions=self.bundle.version_map(),
             )
             guard_on = bool(
-                self.settings.groq_guard_enabled
+                (
+                    self.settings.ollama_guard_enabled
+                    if self.settings.ai_provider == "ollama"
+                    else self.settings.ai_guard_enabled
+                )
                 or getattr(self.settings, "guard_required_for_safety", False)
             )
-            final_status, _agg_ai = aggregate_decision(det_for_agg, llm_result, guard_enabled=guard_on)
+            final_status, _agg_ai = aggregate_decision(
+                det_for_agg,
+                llm_result,
+                guard_enabled=guard_on,
+                ai_required=self.settings.ai_required,
+            )
 
         predicted_violation = final_status in (AuditStatus.NON_COMPLIANT, AuditStatus.NEEDS_REVIEW)
         return SamplePredictionRecord(
@@ -223,8 +232,24 @@ class OfflineEvaluationRunner:
             mode=mode,
             evaluated_at_utc=datetime.now(UTC).isoformat(),
             policy_bundle_version=self.bundle.bundle_version,
-            ai_context_model=self.settings.groq_context_model if mode in ("ai", "hybrid") else None,
-            ai_guard_model=self.settings.groq_guard_model if mode in ("ai", "hybrid") else None,
+            ai_context_model=(
+                (
+                    self.settings.ollama_context_model or self.settings.ollama_model
+                    if self.settings.ai_provider == "ollama"
+                    else self.settings.ai_context_model
+                )
+                if mode in ("ai", "hybrid")
+                else None
+            ),
+            ai_guard_model=(
+                (
+                    self.settings.ollama_guard_model
+                    if self.settings.ai_provider == "ollama"
+                    else self.settings.ai_guard_model
+                )
+                if mode in ("ai", "hybrid")
+                else None
+            ),
             config={
                 "split": split,
                 "limit": limit,

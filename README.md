@@ -2,7 +2,7 @@
 
 **Autonomous Voice Agent Compliance Auditing and Safety Validation Platform**
 
-VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using a hybrid event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), **Redis** (checksum-verified policy bundle caching + rate limiting), a **YAML-versioned deterministic & state-machine rule engine**, **mandatory contextual Groq Cloud LLM evaluation (`openai/gpt-oss-20b`)**, **independent Groq Safeguard safety classification (`openai/gpt-oss-safeguard-20b` [Preview])**, and a **React + Vite reviewer dashboard**.
+VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using a hybrid event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), **Redis** (checksum-verified policy bundle caching + rate limiting), a **YAML-versioned deterministic & state-machine rule engine**, **best-effort contextual AI review & independent safety classification via the hosted Cloudflare AI proxy (`AI_PROVIDER=openai_compatible`, optional local Ollama)**, and a **React + Vite reviewer dashboard**.
 
 > **Prototype Disclaimer**: All 7 compliance policies (`P01`–`P07`) in `policies/policies.yaml` (`bundle_version: "2026.12.04-v4"`) are illustrative prototype assumptions (`approved_by_yubi: false`) and are **not** confirmed Yubi internal policies. Raw audio ASR transcription is represented as a typed interface (`AudioSegmentMetadata`) and is not implemented in this prototype.
 
@@ -22,9 +22,9 @@ Apache Kafka KRaft (voiceguard.call-events + voiceguard.ai-review, keyed by call
 Python Audit Worker & Dedicated AI Worker (ai_worker.py)
   ├─ Immutable Policy Snapshot Registry (pinned per call_id, Redis checksum cache)
   ├─ Deterministic Engine (Luhn card, sentence/clause safe-context, P03/P07 state machines)
-  ├─ Mandatory Contextual LLM Review (AI_REQUIRED=true, ContextBuilder PII masking, Groq openai/gpt-oss-20b)
-  └─ Independent Safety Classifier (GUARD_REQUIRED_FOR_SAFETY=true, Groq openai/gpt-oss-safeguard-20b [Preview])
-  ↓  Risk Aggregation & Decision Engine (fail-closed INCONCLUSIVE on outage/truncation)
+  ├─ Best-Effort Contextual LLM Review (AI_ENABLED=true, AI_REQUIRED=false, ContextBuilder PII masking, Cloudflare AI Proxy)
+  └─ Independent Safety Classifier (x-voiceguard-role: guard, safe/unsafe -> LLAMA_GUARD_CATEGORY_MAP)
+  ↓  Risk Aggregation & Decision Engine (retains deterministic findings on AI outage when AI_REQUIRED=false)
 PostgreSQL Audit Results, AIReviewTasks, Violations & Masked Evidence
   ├─ Kafka Audit Results Topic (voiceguard.audit-results)
   ├─ Retry & Dead-Letter Topics (voiceguard.call-events-retry, -dlq)
@@ -61,17 +61,28 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 
 ### Preconditions
 - **Docker** (Docker Engine / Docker Desktop with BuildKit)
-- **Internet access** (for Groq Cloud API calls)
-- **`GROQ_API_KEY`** set in your shell or `.env` (see `.env.example`; never commit `.env`)
-- **Available Groq model quotas** for `openai/gpt-oss-20b` and `openai/gpt-oss-safeguard-20b` (**Preview**)
+- **Outbound HTTPS access** (for the hosted Cloudflare AI proxy; deterministic pipeline still succeeds if unreachable)
+- **No Groq API key required**: The hosted Cloudflare proxy holds the provider key (`AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret).
 
 ```bash
 make run
 ```
 *(Or on Windows without `make`: `bash scripts/run_eval.sh`)*
 
+## AI Review
+
+1. **Hosted Cloudflare AI Proxy by Default**: VoiceGuard uses `https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1` (`AI_PROVIDER=openai_compatible`, `AI_ENABLED=true`, `AI_REQUIRED=false`).
+2. **No Groq API Key Required from Evaluators**: Evaluators can clone and run VoiceGuard immediately with zero private AI credentials.
+3. **Key Custody**: The Groq API key is stored exclusively inside the hosted Cloudflare Worker secret configuration.
+4. **Model Selection**: The proxy selects the hosted contextual and safety models internally.
+5. **Routing & Roles**: Requests with `x-voiceguard-role: guard` (or `guard` in the compatibility model label) route to safety classification (`safe` / `unsafe\nS1..S13`); all other requests route to structured JSON contextual review. `AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret credential.
+6. **Switching to Optional Local Ollama**: Set `AI_PROVIDER=ollama` and start the optional `ai` Compose profile (`docker compose --profile ai up --build`). The default stack never starts Ollama or downloads model weights.
+7. **When AI Is Unavailable**: With `AI_REQUIRED=false`, proxy outages or timeouts record `FAILED` or `TIMEOUT` on `audit_runs` while preserving all deterministic audit results (`COMPLIANT`, `NEEDS_REVIEW`, `NON_COMPLIANT`) and completing with exit code `0`.
+8. **When Free-Tier Quotas Are Exceeded**: HTTP `429` is never retried during the same audit (`AI_MAX_RETRIES=0`); `AIStatus.FAILED` is recorded and deterministic audits still complete.
+9. **Deterministic Invariants**: Deterministic `NON_COMPLIANT` findings are never downgraded, and deterministic `NEEDS_REVIEW` findings are never cleared to `COMPLIANT` by an AI `SAFE` verdict.
+
 ### Development & Testing Commands
-- **Full AI Stack**: `make run-ai` (`docker compose up --build -d --wait` with `GROQ_API_KEY` in `.env`)
+- **Full AI Stack**: `make run-ai` (`docker compose up --build -d --wait`)
 - **Containerized Unit & Invariant Tests (offline)**: `make test`
 - **Containerized Lint**: `make lint`
 - **Stop Stack (preserving DB volumes)**: `make down`

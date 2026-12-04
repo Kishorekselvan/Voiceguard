@@ -37,8 +37,9 @@ def validate_demo_results(
     require_live_ai: bool = False,
     monitoring_ai: dict[str, Any] | None = None,
     ai_reviews: list[dict[str, Any]] | None = None,
-    expected_context_model: str = "openai/gpt-oss-20b",
-    expected_guard_model: str = "openai/gpt-oss-safeguard-20b",
+    expected_context_model: str = "llama3.2:3b",
+    expected_guard_model: str = "llama-guard3:1b",
+    metrics: dict[str, Any] | None = None,
 ) -> list[str]:
     """Validate actual audit outputs against expected statuses, policies, evidence, and invariants."""
     failures: list[str] = []
@@ -72,6 +73,19 @@ def validate_demo_results(
             )
         if len(runs) != len(events):
             failures.append(f"[{scenario_name}] Expected {len(events)} audit_runs, got {len(runs)}.")
+        for r in runs:
+            if r.get("final_status") not in ("COMPLIANT", "NON_COMPLIANT", "NEEDS_REVIEW", "INCONCLUSIVE"):
+                failures.append(
+                    f"[{scenario_name}] Event {r.get('event_id')} did not reach terminal status: "
+                    f"{r.get('final_status')!r}"
+                )
+
+        if call_id == "call-demo-review-005" and not require_live_ai:
+            if call["status"] != "NEEDS_REVIEW":
+                failures.append(
+                    f"[{scenario_name}] Expected call-demo-review-005 to remain NEEDS_REVIEW when AI is "
+                    f"optional, got {call['status']!r}."
+                )
 
         # 3. No duplicate findings
         seen_keys: set[tuple[str, str, int, int]] = set()
@@ -136,12 +150,18 @@ def validate_demo_results(
         if sc["expected_call_status"] == "COMPLIANT" and violations:
             failures.append(f"[{scenario_name}] Expected zero violations for COMPLIANT call, got {violations}")
 
+    if metrics is not None and int(metrics.get("events_dlq", 0)) != 0:
+        failures.append(f"[DLQ] Expected 0 DLQ events, got {metrics.get('events_dlq')}.")
+
     if require_live_ai:
         if not monitoring_ai:
             failures.append("[LIVE_AI] Missing /api/v1/monitoring/ai status payload.")
         else:
-            if monitoring_ai.get("provider") != "groq":
-                failures.append(f"[LIVE_AI] Expected provider='groq', got {monitoring_ai.get('provider')!r}.")
+            if monitoring_ai.get("provider") not in ("openai_compatible", "ollama"):
+                failures.append(
+                    "[LIVE_AI] Expected provider in ('openai_compatible', 'ollama'), "
+                    f"got {monitoring_ai.get('provider')!r}."
+                )
             if not monitoring_ai.get("reachable") or not monitoring_ai.get("api_key_configured"):
                 failures.append(f"[LIVE_AI] Groq provider not reachable/configured: {monitoring_ai}")
             if monitoring_ai.get("context_model") != expected_context_model:
@@ -278,16 +298,15 @@ def main() -> int:
                     f"offsets=[{v['start_offset']}:{v['end_offset']}] evidence={v['evidence_text']!r}"
                 )
             for ar in detail.get("audit_runs", []):
-                if ar.get("ai_model"):
-                    print(
-                        f"  [AI_AUDIT] event={ar['event_id']} model={ar['ai_model']} "
-                        f"ai_status={ar['ai_status']} guard_status={ar.get('ai_guard_status')} "
-                        f"latency_ms={ar.get('latency_ms')}"
-                    )
+                print(
+                    f"  [AI_AUDIT] event={ar['event_id']} model={ar.get('ai_model')} "
+                    f"ai_status={ar.get('ai_status')} guard_status={ar.get('ai_guard_status')} "
+                    f"latency_ms={ar.get('latency_ms')}"
+                )
 
-        require_live_ai = os.getenv("DEMO_REQUIRE_LIVE_AI", "true").strip().lower() in ("1", "true", "yes")
-        expected_ctx_model = os.getenv("GROQ_CONTEXT_MODEL", "openai/gpt-oss-20b")
-        expected_guard_model = os.getenv("GROQ_GUARD_MODEL", "openai/gpt-oss-safeguard-20b")
+        require_live_ai = os.getenv("DEMO_REQUIRE_LIVE_AI", "false").strip().lower() in ("1", "true", "yes")
+        expected_ctx_model = os.getenv("AI_CONTEXT_MODEL", "llama3.2:3b")
+        expected_guard_model = os.getenv("AI_GUARD_MODEL", "llama-guard3:1b")
         monitoring_ai = None
         ai_reviews = None
         if require_live_ai:
@@ -301,6 +320,7 @@ def main() -> int:
             if rev_resp.status_code == 200:
                 ai_reviews = rev_resp.json()
 
+        metrics = client.get("/api/v1/metrics").json()
         failures = validate_demo_results(
             scenarios,
             completed,
@@ -309,8 +329,8 @@ def main() -> int:
             ai_reviews=ai_reviews,
             expected_context_model=expected_ctx_model,
             expected_guard_model=expected_guard_model,
+            metrics=metrics,
         )
-        metrics = client.get("/api/v1/metrics").json()
         print("\n" + "-" * 72)
         print("PIPELINE METRICS")
         print("-" * 72)

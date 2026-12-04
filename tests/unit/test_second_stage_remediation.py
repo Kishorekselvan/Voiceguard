@@ -566,7 +566,6 @@ def test_priority_6_and_10_5_credential_separation_and_prod_validation() -> None
                     app_env="production",
                     auth_enabled=True,
                     database_url="postgresql+psycopg://prod:strongpass@db:5432/vg",
-                    groq_api_key="gsk_test_prod_key_12345",
                     redis_enabled=True,
                     rate_limit_fail_closed=True,
                     **kwargs,
@@ -583,7 +582,6 @@ def test_priority_6_and_10_5_credential_separation_and_prod_validation() -> None
                 api_reviewer_token="uniq-reviewer-token-1234",
                 api_workflow_token="uniq-workflow-token-1234",
                 database_url="postgresql+psycopg://prod:strongpass@db:5432/vg",
-                groq_api_key="gsk_test_prod_key_12345",
                 redis_enabled=False,
                 rate_limit_fail_closed=False,
             )

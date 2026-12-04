@@ -235,6 +235,7 @@ def aggregate_decision(
     det: DeterministicEvaluationResult,
     llm_result: LLMReviewResult | None,
     guard_enabled: bool = False,
+    ai_required: bool = True,
 ) -> tuple[AuditStatus, AIStatus]:
     """Authoritative deterministic aggregation: LLM/Guard never override or clear deterministic findings."""
     ai_stat = llm_result.ai_status if llm_result else AIStatus.SKIPPED
@@ -250,9 +251,9 @@ def aggregate_decision(
             return AuditStatus.PENDING, AIStatus.PENDING
         if llm_result is None or ai_stat == AIStatus.DISABLED:
             return AuditStatus.NEEDS_REVIEW, AIStatus.DISABLED
-        if ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
+        if ai_required and ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
             return AuditStatus.INCONCLUSIVE, ai_stat
-        if guard_enabled and guard_stat in ("FAILED", "TIMEOUT", "INCONCLUSIVE"):
+        if ai_required and guard_enabled and guard_stat in ("FAILED", "TIMEOUT", "INCONCLUSIVE"):
             return AuditStatus.INCONCLUSIVE, ai_stat
         return AuditStatus.NEEDS_REVIEW, ai_stat
 
@@ -262,12 +263,12 @@ def aggregate_decision(
     if guard_enabled:
         if guard_stat == "UNSAFE":
             return AuditStatus.NEEDS_REVIEW, ai_stat
-        if guard_stat in ("FAILED", "TIMEOUT", "INCONCLUSIVE"):
+        if ai_required and guard_stat in ("FAILED", "TIMEOUT", "INCONCLUSIVE"):
             return AuditStatus.INCONCLUSIVE, ai_stat
 
     if llm_result and ai_stat in (AIStatus.VIOLATION_SUSPECTED, AIStatus.NEEDS_REVIEW):
         return AuditStatus.NEEDS_REVIEW, ai_stat
-    if llm_result and ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
+    if ai_required and llm_result and ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
         return AuditStatus.INCONCLUSIVE, ai_stat
     return AuditStatus.COMPLIANT, ai_stat
 
@@ -500,7 +501,11 @@ def process_transcript_event(
         if det_result.needs_ai_review and defer_ai_review and ai_mandatory:
             llm_result = LLMReviewResult(
                 ai_status=AIStatus.PENDING,
-                model=settings.groq_context_model,
+                model=(
+                    settings.ollama_context_model or settings.ollama_model
+                    if settings.ai_provider == "ollama"
+                    else settings.ai_context_model
+                ),
                 prompt_version=settings.ai_prompt_version,
             )
         elif det_result.needs_ai_review and ai_mandatory:
@@ -537,8 +542,14 @@ def process_transcript_event(
                 prompt_version=settings.ai_prompt_version,
             )
 
+        guard_on = (
+            settings.ollama_guard_enabled if settings.ai_provider == "ollama" else settings.ai_guard_enabled
+        )
         final_status, ai_status = aggregate_decision(
-            det_result, llm_result, guard_enabled=settings.groq_guard_enabled
+            det_result,
+            llm_result,
+            guard_enabled=guard_on,
+            ai_required=settings.ai_required,
         )
 
         # ── PHASE 3: Short transaction with optimistic generation guard + atomic AuditResultOutbox ──
@@ -666,7 +677,7 @@ def process_transcript_event(
             )
         )
     elif (
-        settings.groq_guard_enabled
+        (settings.ollama_guard_enabled if settings.ai_provider == "ollama" else settings.ai_guard_enabled)
         and llm_result is not None
         and llm_result.guard_status == "UNSAFE"
         and not det_result.findings
@@ -710,7 +721,11 @@ def process_transcript_event(
             review_purpose="EVENT_CONTEXTUAL",
             context_digest=built_ctx.context_digest,
             status="PENDING",
-            model_name=settings.groq_context_model,
+            model_name=(
+                settings.ollama_context_model or settings.ollama_model
+                if settings.ai_provider == "ollama"
+                else settings.ai_context_model
+            ),
             prompt_version=settings.ai_prompt_version,
         )
         session.add(ai_task)
@@ -863,7 +878,11 @@ def evaluate_call_completion(
         review_purpose="CONVERSATION_COMPLETION",
         context_digest=ctx.context_digest,
         status="PENDING",
-        model_name=settings.groq_context_model,
+        model_name=(
+            settings.ollama_context_model or settings.ollama_model
+            if settings.ai_provider == "ollama"
+            else settings.ai_context_model
+        ),
         prompt_version=settings.ai_prompt_version,
     )
     session.add(task)

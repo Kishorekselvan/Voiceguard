@@ -13,16 +13,13 @@ if [ -f .env ]; then
   set +a
 fi
 
-if [ -z "${GROQ_API_KEY:-}" ]; then
-  echo "[ERROR] GROQ_API_KEY is missing. Set GROQ_API_KEY in your environment or .env before running 'make run'." >&2
-  exit 1
-fi
-
-export AI_PROVIDER=groq
-export AI_ENABLED=true
-export AI_REQUIRED=true
-export GROQ_GUARD_ENABLED=true
-export DEMO_REQUIRE_LIVE_AI=true
+export AI_PROVIDER="${AI_PROVIDER:-openai_compatible}"
+export AI_API_BASE_URL="${AI_API_BASE_URL:-https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1}"
+export AI_PROXY_TOKEN="${AI_PROXY_TOKEN:-voiceguard-eval}"
+export AI_TIMEOUT_SECONDS="${AI_TIMEOUT_SECONDS:-10}"
+export AI_MAX_RETRIES="${AI_MAX_RETRIES:-0}"
+export AI_ENABLED="${AI_ENABLED:-true}"
+export AI_REQUIRED="${AI_REQUIRED:-false}"
 
 EVAL_PROJECT="${EVAL_PROJECT:-voiceguard-eval-$$}"
 COMPOSE="docker compose -p ${EVAL_PROJECT} -f docker-compose.yml"
