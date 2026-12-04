@@ -11,7 +11,7 @@
 
 ## 2. Trust-Boundary & State-Machine Containment
 - **P03 & P07 Trust Boundaries**: Untrusted transcript `metadata` rejects verification/escalation keys; `VERIFICATION_CONFIRMED`, `VERIFICATION_FAILED`, and `VERIFICATION_EXPIRED` require exact active `verification_session_id` and `verification_generation` matching without synthetic-session exceptions or silent expiry clearing/extension.
-- **Agent Transfer Revocation**: `resolve_active_authorized_agent` authorizes only the latest valid `AGENT_TRANSFER` target, revoking prior agents immediately.
+- **Agent Transfer Revocation & Historical Fail-Closed Ownership**: `resolve_active_authorized_agent` authorizes only the latest valid `workflow` `AGENT_TRANSFER` target, revoking prior agents immediately, and fails closed (`None` → `403 Forbidden`) when untrusted historical transfers exist without a superseding `workflow` transfer.
 - **AI / LLM Containment**: `build_audit_prompt` slices windows using original offsets before sanitizing injection markers; `validate_llm_result` validates `policy_id` against `policy_evidence_map` and requires verbatim `evidence_quote`.
 
 ## 3. Data Privacy, Logging & Container Hygiene

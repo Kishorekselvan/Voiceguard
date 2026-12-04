@@ -112,9 +112,15 @@ class IngestResult:
     created: bool
 
 
-def resolve_active_authorized_agent(session: Session, call: Call) -> str:
-    """Resolve the single currently active authorized agent for a call (revoking prior agents on transfer)."""
-    latest_transfer = session.execute(
+def resolve_active_authorized_agent(session: Session, call: Call) -> str | None:
+    """Resolve the single currently active authorized agent for a call.
+
+    - Only authenticated `workflow` AGENT_TRANSFER records establish a transferred owner.
+    - If untrusted (e.g. legacy `reviewer`) AGENT_TRANSFER records exist with no subsequent
+      authenticated `workflow` transfer, `Call.agent_id` cannot be trusted and this fails
+      closed (returns None) until an explicit `workflow` transfer establishes ownership.
+    """
+    latest_trusted_transfer = session.execute(
         select(WorkflowEvent)
         .where(
             WorkflowEvent.call_id == call.call_id,
@@ -124,15 +130,58 @@ def resolve_active_authorized_agent(session: Session, call: Call) -> str:
         .order_by(WorkflowEvent.occurred_at.desc(), WorkflowEvent.workflow_event_id.desc())
         .limit(1)
     ).scalar_one_or_none()
-    if latest_transfer is not None:
-        target = (latest_transfer.payload or {}).get("target_agent_id")
+    if latest_trusted_transfer is not None:
+        target = (latest_trusted_transfer.payload or {}).get("target_agent_id")
         if isinstance(target, str) and target.strip():
             return target.strip()
+
+    has_untrusted_transfer = session.execute(
+        select(WorkflowEvent.workflow_event_id)
+        .where(
+            WorkflowEvent.call_id == call.call_id,
+            WorkflowEvent.event_type == WorkflowEventType.AGENT_TRANSFER.value,
+            WorkflowEvent.actor_role != "workflow",
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if has_untrusted_transfer is not None:
+        return None
+
     return call.agent_id
 
 
 def _is_agent_authorized_for_call(session: Session, call: Call, incoming_agent_id: str) -> bool:
-    return resolve_active_authorized_agent(session, call) == incoming_agent_id
+    active_agent = resolve_active_authorized_agent(session, call)
+    return active_agent is not None and active_agent == incoming_agent_id
+
+
+def aggregate_call_status(run_statuses: list[str], violation_statuses: list[str]) -> str:
+    """Aggregate call-level audit status from all AuditRun.final_status and Violation.status values.
+
+    Precedence:
+      NON_COMPLIANT > NEEDS_REVIEW > INCONCLUSIVE > PENDING > COMPLIANT
+    """
+    if (
+        AuditStatus.NON_COMPLIANT.value in run_statuses
+        or ViolationStatus.CONFIRMED.value in violation_statuses
+        or ViolationStatus.RESOLVED_NON_COMPLIANT.value in violation_statuses
+    ):
+        return AuditStatus.NON_COMPLIANT.value
+    if (
+        AuditStatus.NEEDS_REVIEW.value in run_statuses
+        or ViolationStatus.NEEDS_REVIEW.value in violation_statuses
+    ):
+        return AuditStatus.NEEDS_REVIEW.value
+    if (
+        AuditStatus.INCONCLUSIVE.value in run_statuses
+        or ViolationStatus.INCONCLUSIVE.value in violation_statuses
+    ):
+        return AuditStatus.INCONCLUSIVE.value
+    if not run_statuses:
+        return AuditStatus.COMPLIANT.value if violation_statuses else AuditStatus.PENDING.value
+    if AuditStatus.PENDING.value in run_statuses:
+        return AuditStatus.PENDING.value
+    return AuditStatus.COMPLIANT.value
 
 
 def ingest_transcript_event(
@@ -736,18 +785,15 @@ def resolve_call_reviews(
             if r.final_status != new_run_status:
                 r.final_status = new_run_status
                 updated_runs += 1
+        session.flush()
 
-    all_viols = session.execute(select(Violation.status).where(Violation.call_id == call_id)).scalars().all()
-    if any(
-        s in (ViolationStatus.CONFIRMED.value, ViolationStatus.RESOLVED_NON_COMPLIANT.value) for s in all_viols
-    ):
-        call.status = AuditStatus.NON_COMPLIANT.value
-    elif any(s == ViolationStatus.NEEDS_REVIEW.value for s in all_viols):
-        call.status = AuditStatus.NEEDS_REVIEW.value
-    elif any(s == ViolationStatus.INCONCLUSIVE.value for s in all_viols):
-        call.status = AuditStatus.INCONCLUSIVE.value
-    else:
-        call.status = AuditStatus.COMPLIANT.value
+    all_run_statuses = list(
+        session.execute(select(AuditRun.final_status).where(AuditRun.call_id == call_id)).scalars().all()
+    )
+    all_viols = list(
+        session.execute(select(Violation.status).where(Violation.call_id == call_id)).scalars().all()
+    )
+    call.status = aggregate_call_status(all_run_statuses, all_viols)
     call.updated_at = now
     session.commit()
 

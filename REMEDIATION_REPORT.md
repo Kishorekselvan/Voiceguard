@@ -88,3 +88,17 @@
 - **Root Cause**: `ReviewResolutionIn` (`src/voiceguard/schemas/events.py`) and `resolve_call_reviews` (`src/voiceguard/ingestion/service.py`) permitted omitting both `violation_id` and `violation_ids`, allowing accidental bulk approval of all pending findings on a call.
 - **Files Modified**: `src/voiceguard/schemas/events.py`, `src/voiceguard/ingestion/service.py`, `tests/unit/test_security_and_hardening_regression.py`, `tests/unit/test_final_security_patch.py`.
 - **Implementation**: Added `@model_validator(mode="after")` on `ReviewResolutionIn` requiring either `violation_id` or a non-empty, unique `violation_ids` list (rejecting missing, empty, duplicate, blank, or contradictory selections with HTTP `422`), and enforced strict call ownership + resolvable status (`NEEDS_REVIEW`/`INCONCLUSIVE`) checks in `resolve_call_reviews` while preserving immutable `REVIEW_RESOLUTION` audit records.
+
+---
+
+## Part IV: Final Two-Issue Correctness Patch
+
+### FIX H-01 – Correct Historical Agent Ownership After Reviewer-Created Transfers
+- **Root Cause**: `resolve_active_authorized_agent` in `src/voiceguard/ingestion/service.py` fell back to `Call.agent_id` when no `workflow`-role `AGENT_TRANSFER` existed, which could leave a target agent authorized if an older code version had mutated `Call.agent_id` via a `reviewer`-created `AGENT_TRANSFER`.
+- **Files Modified**: `src/voiceguard/ingestion/service.py`, `tests/unit/test_final_two_issue_patch.py`.
+- **Implementation**: Updated `resolve_active_authorized_agent` to check for any non-`workflow` `AGENT_TRANSFER` rows when no `workflow` `AGENT_TRANSFER` exists. If untrusted transfers exist without a subsequent authenticated `workflow` transfer, it fails closed (`None` -> `403 Forbidden`) until an explicit authenticated `workflow` transfer establishes ownership. Historical DB rows are preserved untouched; no migration was required.
+
+### FIX H-02 – Correct Call-Level Audit Status After Reviewer Resolution
+- **Root Cause**: `resolve_call_reviews` in `src/voiceguard/ingestion/service.py` recalculated `call.status` solely from `Violation.status` (overlooking `INCONCLUSIVE` / `NON_COMPLIANT` `AuditRun` records without violation rows) and queried `AuditRun.final_status` before flushing updated `AuditRun` rows under `autoflush=False`.
+- **Files Modified**: `src/voiceguard/ingestion/service.py`, `tests/unit/test_final_two_issue_patch.py`.
+- **Implementation**: Added `aggregate_call_status(run_statuses, violation_statuses)` enforcing deterministic precedence (`NON_COMPLIANT > NEEDS_REVIEW > INCONCLUSIVE > PENDING > COMPLIANT`), flushed updated `AuditRun.final_status` rows before re-querying, and recalculated `call.status` from both `AuditRun.final_status` and `Violation.status`.
