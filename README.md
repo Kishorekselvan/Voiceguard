@@ -57,6 +57,10 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 
 ---
 
+- **Deterministic Stack**: `docker compose up --build` (set `AI_ENABLED=false`, `AI_REQUIRED=false` for deterministic-only mode)
+- **Full AI Stack (Dockerized Ollama)**: `docker compose --profile ai up --build`
+- **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [DOCKER_OLLAMA.md](DOCKER_OLLAMA.md)
+
 ## Policy Catalog (Prototype Assumptions, `2026.12.04-v4`)
 
 All policies carry `approved_by_yubi: false` in `policies/policies.yaml` and are documented in [policies/POLICY_CATALOG.md](policies/POLICY_CATALOG.md):

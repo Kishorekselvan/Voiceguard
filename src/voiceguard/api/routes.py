@@ -1,7 +1,12 @@
 """FastAPI route definitions with auth protection, partial-success batching, workflow & readiness checks."""
 
+from dataclasses import asdict
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
 from confluent_kafka.admin import AdminClient
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -59,6 +64,7 @@ from voiceguard.schemas.events import (
     WorkflowEventAck,
     WorkflowEventIn,
 )
+from voiceguard.stt.service import AudioValidationError, FasterWhisperSTTService
 
 router = APIRouter()
 
@@ -682,3 +688,75 @@ def recover_outbox(
 ) -> dict[str, int]:
     recovered = recover_outbox_events(db, include_dead_letter=include_dead_letter)
     return {"recovered_outbox_events": recovered}
+
+
+@router.post("/api/v1/transcribe", tags=["stt"])
+async def transcribe_audio(
+    request: Request,
+    file: UploadFile = File(...),
+    submit_to_audit: bool = Form(default=False),
+    call_id: str | None = Form(default=None),
+    event_id: str | None = Form(default=None),
+    agent_id: str = Form(default="audio-agent"),
+    sequence_number: int = Form(default=1),
+    speaker: str = Form(default="agent"),
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
+) -> dict[str, Any]:
+    """Transcribe an uploaded audio file locally with faster-whisper and optionally submit to audit."""
+    _enforce_rate_limit(request)
+    stt_service: FasterWhisperSTTService = getattr(
+        request.app.state, "stt_service", FasterWhisperSTTService(request.app.state.settings)
+    )
+    data = await file.read()
+    try:
+        result = stt_service.transcribe_bytes(data, file.filename)
+    except AudioValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    if result.status == "unavailable":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=result.error or "STT unavailable"
+        )
+    if result.status == "timeout":
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=result.error or "STT timeout")
+    if result.status == "failed":
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=result.error or "STT failed")
+
+    ingestion_out: dict[str, Any] | None = None
+    if submit_to_audit:
+        if not result.transcript:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Empty transcript cannot be submitted to audit.",
+            )
+        try:
+            sp_enum = Speaker(speaker.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="When submit_to_audit=true, speaker must be 'agent' or 'customer'.",
+            ) from exc
+        resolved_call_id = call_id or f"stt-{uuid4().hex[:12]}"
+        resolved_event_id = event_id or f"stt-ev-{uuid4().hex[:12]}"
+        ev_in = TranscriptEventIn(
+            event_id=resolved_event_id,
+            call_id=resolved_call_id,
+            agent_id=agent_id,
+            timestamp=datetime.now(UTC),
+            sequence_number=sequence_number,
+            speaker=sp_enum,
+            text=result.transcript,
+            metadata={"source": "stt", "extensions": {"stt_model": result.model, "language": result.language}},
+        )
+        try:
+            ing = ingest_transcript_event(db, ev_in, request.app.state.settings)
+            ingestion_out = asdict(ing)
+        except (DuplicateConflictError, AgentMismatchError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    return {
+        **result.model_dump(mode="json"),
+        "submitted_to_audit": bool(submit_to_audit and ingestion_out is not None),
+        "ingestion": ingestion_out,
+    }

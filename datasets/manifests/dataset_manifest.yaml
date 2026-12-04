@@ -1,0 +1,31 @@
+version: "1.0"
+generated_at: "2026-12-04"
+note: "Local dataset manifest for offline evaluation. Raw files under datasets/raw/ are never modified."
+datasets:
+  insure_dial:
+    path: "datasets/raw/insure_dial"
+    format: "parquet"
+    splits:
+      real: "data/real-00000-of-00001.parquet"
+      synthetic: "data/synthetic-00000-of-00001.parquet"
+    modalities: ["text"]
+    license: "See datasets/raw/insure_dial/README.md (DataFramer / EACL 2026)"
+    evaluation_granularity: "conversation"
+  icfd_31k:
+    path: "datasets/raw/icfd_31k"
+    format: "jsonl.zst+parquet"
+    splits:
+      source_conversations_test: "source_conversations/test-*.jsonl.zst"
+      source_conversations_val: "source_conversations/validation-*.jsonl.zst"
+      streaming_chunks_test: "streaming_chunks/test-*.parquet"
+    modalities: ["text"]
+    license: "See datasets/raw/icfd_31k/README.md (defensive research/education only)"
+    evaluation_granularity: ["conversation", "streaming_chunk"]
+  nemotron_audio_safety:
+    path: "datasets/raw/nemotron_audio_safety"
+    format: "csv+wav"
+    metadata_file: "metadata.csv"
+    audio_dir: "audio"
+    modalities: ["audio", "text"]
+    license: "CC-BY-4.0 (see datasets/raw/nemotron_audio_safety/LICENSE)"
+    evaluation_granularity: "sample"

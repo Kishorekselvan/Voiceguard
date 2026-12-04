@@ -96,14 +96,20 @@ services:
       AI_REQUIRED: ${AI_REQUIRED:-true}
       AI_ENABLED: ${AI_ENABLED:-true}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
       OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
       OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120.0}
       OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-4}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
+      STT_ENABLED: ${STT_ENABLED:-true}
+      STT_PROVIDER: ${STT_PROVIDER:-faster-whisper}
+      STT_MODEL: ${STT_MODEL:-base}
+      STT_DEVICE: ${STT_DEVICE:-cpu}
+      STT_COMPUTE_TYPE: ${STT_COMPUTE_TYPE:-int8}
       REDIS_ENABLED: ${REDIS_ENABLED:-false}
       REDIS_URL: redis://redis:6379/0
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-20000}
@@ -151,20 +157,57 @@ services:
       AI_REQUIRED: ${AI_REQUIRED:-true}
       AI_ENABLED: ${AI_ENABLED:-true}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
       OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
       OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120.0}
       OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-4}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  ollama:
+    image: ollama/ollama:latest
+    container_name: voiceguard-ollama
+    profiles: ["ai"]
+    restart: unless-stopped
+    expose:
+      - "11434"
+    environment:
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  ollama-init:
+    build: .
+    container_name: voiceguard-ollama-init
+    profiles: ["ai"]
+    command: ["python", "scripts/init_ollama_models.py"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
+      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
+      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
+    restart: "no"
+
   ai-worker:
     build: .
     container_name: voiceguard-ai-worker
+    profiles: ["ai"]
     restart: unless-stopped
     command: ["python", "-m", "voiceguard.messaging.ai_worker"]
     depends_on:
@@ -172,6 +215,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
     environment:
       APP_ENV: development
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
@@ -181,11 +226,12 @@ services:
       AI_REQUIRED: ${AI_REQUIRED:-true}
       AI_ENABLED: ${AI_ENABLED:-true}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
       OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
       OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120.0}
       OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-4}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       AI_PROMPT_VERSION: ${AI_PROMPT_VERSION:-v2.0.0}
@@ -213,3 +259,4 @@ services:
 volumes:
   pg_data:
   kafka_data:
+  ollama_data:

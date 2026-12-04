@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     rate_limit_fail_closed: bool = False
     policy_cache_ttl_seconds: int = 60
 
+    # Local Speech-to-Text (faster-whisper)
+    stt_enabled: bool = True
+    stt_provider: str = "faster-whisper"
+    stt_model: str = "base"
+    stt_device: str = "cpu"
+    stt_compute_type: str = "int8"
+    stt_max_file_bytes: int = 25 * 1024 * 1024
+    stt_max_duration_seconds: float = 600.0
+    stt_timeout_seconds: float = 60.0
+
 
 _INSECURE_PLACEHOLDER_TOKENS = frozenset(
     {

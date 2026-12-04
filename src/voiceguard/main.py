@@ -12,6 +12,7 @@ from voiceguard.database.session import create_db_engine, create_session_factory
 from voiceguard.observability.logging import configure_logging, get_logger
 from voiceguard.observability.redis_cache import RedisCacheClient
 from voiceguard.policies.registry import load_policy_bundle, sync_policies_to_db
+from voiceguard.stt.service import FasterWhisperSTTService
 
 logger = get_logger(__name__)
 
@@ -39,6 +40,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         app.state.session_factory = session_factory
         app.state.policy_bundle = bundle
         app.state.redis_cache = RedisCacheClient(settings)
+        app.state.stt_service = FasterWhisperSTTService(settings)
 
         logger.info(
             "VoiceGuard API started",

@@ -23,7 +23,9 @@ Thumbs.db
 
 # Data, models, and transient benchmark outputs
 data/raw/
+datasets/raw/
 data/external/
+artifacts/evaluation_reports/
 *.wav
 *.mp3
 *.flac
