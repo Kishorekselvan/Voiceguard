@@ -1,23 +1,20 @@
-"""Locust load simulation using authenticated workflow events (no spoofed verification metadata)."""
+"""Locust load simulation with run-ID isolation, rate-controlled pacing, and mode-specific workloads."""
 
 import os
-import random
 from datetime import UTC, datetime
 from itertools import count
 from uuid import uuid4
 
-from locust import HttpUser, between, task
+from locust import HttpUser, between, constant_throughput, task
 
-_SAMPLE_UTTERANCES = [
-    ("customer", "My date of birth is 12 August 1992."),
-    ("agent", "Thank you for verifying. Please do not share your OTP with anyone."),
-    ("agent", "Your loan balance is INR 32,500 subject to standard terms and conditions."),
-    ("agent", "Please share your 6-digit OTP right now to complete the process."),
-    ("agent", "This loan has 100% guaranteed approval and zero risk."),
-]
+from benchmarks.workloads.utterances import pick_utterance
 
-_RUN_TAG = uuid4().hex[:6]
+_RUN_TAG = os.getenv("VOICEGUARD_BENCHMARK_RUN_ID", uuid4().hex[:12])
+_WORKLOAD_MODE = os.getenv("VOICEGUARD_WORKLOAD_MODE", "hybrid").strip().lower()
+_TARGET_RPS_ENV = os.getenv("VOICEGUARD_TARGET_RPS", "").strip()
+_USERS_ENV = max(1, int(os.getenv("VOICEGUARD_LOCUST_USERS", "10")))
 _CALL_SEQ = count(1)
+
 _INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 _AUTH_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 _WORKFLOW_TOKEN = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", "dev-workflow-token"))
@@ -26,10 +23,13 @@ _WORKFLOW_TOKEN = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW
 class VoiceGuardUser(HttpUser):
     """Simulates voice agents streaming transcript chunks + authenticated verification workflow events."""
 
-    wait_time = between(
-        float(os.getenv("LOCUST_WAIT_MIN", "0.05")),
-        float(os.getenv("LOCUST_WAIT_MAX", "0.2")),
-    )
+    if _TARGET_RPS_ENV:
+        wait_time = constant_throughput(max(0.1, float(_TARGET_RPS_ENV) / float(_USERS_ENV)))
+    else:
+        wait_time = between(
+            float(os.getenv("LOCUST_WAIT_MIN", "0.05")),
+            float(os.getenv("LOCUST_WAIT_MAX", "0.2")),
+        )
 
     def on_start(self) -> None:
         self.client.trust_env = False
@@ -45,26 +45,31 @@ class VoiceGuardUser(HttpUser):
     @task(8)
     def send_transcript_event(self) -> None:
         self.seq += 1
-        if self.seq == 1:
+        seq_to_send = self.seq
+        if _WORKLOAD_MODE == "out_of_order" and self.seq % 2 == 1:
+            seq_to_send = self.seq + 1
+        elif _WORKLOAD_MODE == "out_of_order" and self.seq % 2 == 0:
+            seq_to_send = self.seq - 1
+
+        if seq_to_send == 1:
             speaker = "agent"
             text = "Hello, before we proceed please verify your date of birth and full name."
         else:
-            speaker, text = random.choice(_SAMPLE_UTTERANCES)
+            speaker, text = pick_utterance(_WORKLOAD_MODE)
 
         payload = {
-            "event_id": f"{self.call_id}-ev-{self.seq}",
+            "event_id": f"{self.call_id}-ev-{seq_to_send}",
             "call_id": self.call_id,
             "agent_id": self.agent_id,
             "timestamp": datetime.now(UTC).isoformat(),
-            "sequence_number": self.seq,
+            "sequence_number": seq_to_send,
             "speaker": speaker,
             "text": text,
-            "metadata": {"benchmark": True},
+            "metadata": {"benchmark": True, "extensions": {"benchmark_run_id": _RUN_TAG}},
         }
         self.client.post("/api/v1/events", json=payload, headers=self.ingest_headers, name="/api/v1/events")
 
-        # After turn 1 challenge, emit an authenticated workflow verification event (never spoofed metadata)
-        if self.seq == 1 and not self.verified:
+        if seq_to_send == 1 and not self.verified:
             wf_payload = {
                 "external_event_id": f"{self.call_id}-wf-verify",
                 "event_type": "VERIFICATION_CONFIRMED",
@@ -82,8 +87,8 @@ class VoiceGuardUser(HttpUser):
             )
             self.verified = True
 
-        # Periodically test duplicate suppression idempotency (~10% of events)
-        if self.seq % 10 == 0:
+        dup_mod = 2 if _WORKLOAD_MODE == "duplicate_heavy" else 10
+        if self.seq % dup_mod == 0:
             self.client.post(
                 "/api/v1/events",
                 json=payload,

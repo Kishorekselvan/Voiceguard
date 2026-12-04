@@ -1,23 +1,24 @@
 # VoiceGuard Scalability Report
 
-## Workload Assumptions vs. Measured Local Baseline
+## 1. Workload Assumptions vs. Measured Local Baseline
 
-- **Modelled Target (Illustrative, Not Measured Yubi Traffic)**:
-  - Steady state: `100,000` calls/day (~`1.16` calls/s, ~`116` events/s assuming ~100 events/call or bursty turn streams).
-  - 10x burst: ~`1,160` events/s.
-- **Measured Local Smoke Benchmark (`scripts/run_benchmark.py --profile smoke`)**:
-  - Environment: Single-node Docker Compose (`postgres`, `kafka`, `api`, `outbox`, `worker`, `ai-worker`) on Windows 11 (`15589.0 MB` host RAM used during run, `63.6%` CPU).
-  - Results: `10` users (`15s`), `563` HTTP requests, `41.83` API RPS, `0.0%` HTTP failure rate, `415/415` (`100.0%`) audited, `0` DLQ, `0` lag, `audit_worker_p50=17.66ms`, `audit_worker_p95=55.69ms`, `api_p95=290.0ms`, `e2e_audit_p95=7719.59ms`.
+- **Modelled Targets (Illustrative Only, Not Measured Yubi Traffic)**:
+  - Steady state: `100,000` calls/day (`~116 events/s`).
+  - 10x burst: `~1,160 events/s`.
+- **Measured Environment**: Windows 11, 16 logical CPUs, 16 GB host RAM, Docker Desktop Linux VM (`1.915 GiB` RAM limit), PostgreSQL 16, Kafka 3.9 KRaft (3 partitions), single API/worker/outbox/ai-worker replicas, Dockerized Ollama (`llama3.2:3b` + `llama-guard3:1b` on CPU).
 
-## Bottleneck Analysis & Scaling Path
+## 2. Measured Experiment Results (Run-ID Isolated)
 
-1. **Decoupled Ingestion & Deterministic Audit**:
-   - FastAPI ingestion writes to PostgreSQL (`OutboxEvent`) without waiting for Kafka or Ollama, keeping ingestion latency low (`ingest_write_p95=320.0ms` under 10-user local Docker load).
-   - `outbox_publisher` uses `FOR UPDATE SKIP LOCKED` + lease tokens to fan out `voiceguard.call-events` and `voiceguard.ai-review`.
-2. **Asynchronous AI Worker & Bounded Concurrency**:
-   - `ai_worker` (`voiceguard.ai-review`) decouples LLM inference latency (`~1-50s` depending on model/hardware) from deterministic turn evaluation.
-   - `OLLAMA_MAX_CONCURRENCY=4` prevents GPU/CPU thrashing per worker instance.
-3. **Horizontal Scaling Path Toward 100k Calls/Day**:
-   - Increase `KAFKA_NUM_PARTITIONS` (currently `3`) keyed by `call_id` to scale `worker` and `ai-worker` replicas linearly while preserving per-call sequence ordering.
-   - Enable Redis (`REDIS_ENABLED=true`) for distributed rate limiting and checksum-verified policy bundle caching to reduce PostgreSQL read load.
-   - Run dedicated GPU-backed Ollama / vLLM inference replicas behind a load balancer for `llama3.2:3b` and `llama-guard3:1b` to keep contextual AI queue depth (`AI_QUEUE_MAX_PENDING=500`) drained.
+| Experiment | Mode | Target ev/s | Offered ev/s | Window Completed ev/s | E2E Audited ev/s | Audited % | API P95 (ms) | Worker P50/P99 (ms) | E2E P95 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `smoke` (10u, 15s) | `deterministic` | — | `31.93` | `18.58` | `21.20` | `100.0%` (`508/508`) | `230.0` | `16.36 / 80.76` | `7,675.65` |
+| `sustained` (40u, 20s) | `hybrid` | `116.0` | `12.23` | `0.71` | `0.27` | `8.22%` (`25/304`) | `9,000.0` | `18.45 / 44,459.53` | `75,167.73` |
+| `burst` (80u, 15s) | `deterministic` (queued behind AI) | `1,160.0` | `6.19` | `0.00` | `0.00` | `0.0%` (`0/262` in 60s) | `3,600.0` | `N/A` (queued) | `N/A` |
+
+- **`ai-comparison` & `soak`**: `ai-comparison` hit a transient `psycopg.OperationalError` (`server closed the connection unexpectedly`) under `1.915 GiB` Docker VM memory pressure; full 15–60 min `sustained`/`soak` and multi-partition horizontal matrix (`3/6/12` partitions) were not executed on this constrained VM.
+
+## 3. Bottleneck Analysis & Scaling Path
+
+1. **Primary Bottleneck (Hybrid Mode)**: CPU-only Ollama inference (`~44s` P99 worker latency, `605–869 MiB` / `1.915 GiB` VM RAM) saturates single-worker throughput and starves concurrent workloads.
+2. **Secondary Bottleneck (Deterministic Mode)**: Single-process Uvicorn HTTP intake + PostgreSQL `calls FOR UPDATE` / `outbox_events` row locking caps deterministic intake well below `1,160 ev/s`.
+3. **Scaling Path**: Deploy GPU-backed Ollama/vLLM replicas, scale Uvicorn API instances behind a load balancer, increase Kafka `voiceguard.call-events` partitions (`6`–`12` keyed by `call_id`) with matching `worker`/`ai-worker` replicas, and allocate `>= 8 GiB` VM RAM.

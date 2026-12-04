@@ -1,15 +1,9 @@
 # VoiceGuard Benchmark Report
 
-- **Timestamp (UTC)**: `2026-12-04T13:12:25.813004+00:00`
-- **OS / Python / CPUs**: `Windows 11` | Python `3.14.10` | `16` logical CPUs
-- **Modelled Targets (Not Measured Yubi Traffic)**: ~116 events/s steady state (100,000 calls/day), ~1,160 events/s 10x burst
+- **Suite ID**: `5d87a961e134` | **Profile**: `burst` | **Timestamp (UTC)**: `2026-12-04T15:27:36.666881+00:00`
+- **Git SHA**: `e54ee97` | **OS**: `Windows 11` | **CPUs**: `16` | **RAM**: `16068.7 MB`
+- **Docker**: `Docker version 29.10.1, build c48360f` | **Python**: `3.14.10`
 
-| Stage | Users | API RPS | HTTP Fail % | API P50/P95/P99 (ms) | Unique Events | Audited (excl. DLQ) | DLQ | E2E P50/P95/P99 (ms) | Eff. ev/s | Lag |
-|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|
-| `stage1_smoke` | 10 | 41.83 | 0.0% | 86.0 / 290.0 / 410.0 | 415 | 415 (100.0%) | 0 | 5472.63 / 7719.59 / 7951.09 | 24.56 | 0 |
-
-## Outcome Breakdown by Stage
-
-| Stage | Non-Compliant | Compliant | Needs Review | Inconclusive | Duplicate Findings |
-|---|---:|---:|---:|---:|---:|
-| `stage1_smoke` | 174 | 241 | 0 | 0 | 0 |
+| Stage | Mode | Offered ev/s | Window Completed ev/s | E2E Audited ev/s | Audited % | API P95/P99 (ms) | E2E P50/P95/P99 (ms) | Dup Findings | Peak Lag |
+|---|---|---:|---:|---:|---:|---|---|---:|---:|
+| `burst_1160rps` | `deterministic` | 6.19 | 0.0 | 0.0 | 0.0% | 3600.0 / 4800.0 | None / None / None | 0 | None |

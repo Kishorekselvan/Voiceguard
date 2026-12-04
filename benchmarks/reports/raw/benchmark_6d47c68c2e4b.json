@@ -1,0 +1,91 @@
+{
+  "benchmark_suite_id": "6d47c68c2e4b",
+  "timestamp_utc": "2026-12-04T15:25:14.930702+00:00",
+  "profile": "fault-recovery",
+  "api_url": "http://127.0.0.1:8000",
+  "machine": {
+    "os": "Windows 11",
+    "python": "3.14.10",
+    "cpu_count_logical": 16,
+    "ram_total_mb": 16068.7,
+    "ram_available_mb": 1512.7,
+    "docker_version": "Docker version 29.10.1, build c48360f",
+    "git_commit_sha": "e54ee97"
+  },
+  "stages": [],
+  "fault_recovery": {
+    "benchmark_run_id": "75b29f892304",
+    "duration_s": 9.61,
+    "scenarios": [
+      {
+        "scenario": "duplicate_event_delivery",
+        "first_status": 202,
+        "second_status": 202,
+        "duplicate_flagged": true
+      },
+      {
+        "scenario": "out_of_order_events",
+        "seq2_status": 202,
+        "seq1_status": 202
+      }
+    ],
+    "ooo_final_status": "COMPLIANT",
+    "dup_final_status": "NON_COMPLIANT",
+    "db_metrics": {
+      "pg_probe_ms": 2.793,
+      "db_connections_total": 14,
+      "db_connections_active": 1,
+      "db_connections_lock_waiting": 0,
+      "calls_count": 2,
+      "unique_persisted_events": 3,
+      "events_processed": 3,
+      "events_pending": 0,
+      "events_dlq": 0,
+      "outbox_pending": 0,
+      "outbox_retry_pending": 0,
+      "outbox_failed": 0,
+      "processing_failures": 1,
+      "audit_runs_count": 3,
+      "worker_latency_ms": {
+        "p50": 12.24,
+        "p90": 16.87,
+        "p95": 17.45,
+        "p99": 17.92,
+        "max": 18.03
+      },
+      "queue_wait_ms": {
+        "p50": 7488.76,
+        "p95": 8885.88
+      },
+      "e2e_latency_ms": {
+        "p50": 7506.78,
+        "p90": 8743.39,
+        "p95": 8897.97,
+        "p99": 9021.63,
+        "max": 9052.55
+      },
+      "ai_tasks": {
+        "total": 0,
+        "completed": 0,
+        "inconclusive_or_failed": 0,
+        "pending": 0,
+        "retry_sum": 0,
+        "latency_ms": {
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null
+        }
+      },
+      "outcome_breakdown": {
+        "non_compliant": 1,
+        "compliant": 2,
+        "needs_review": 0,
+        "inconclusive": 0,
+        "pending": 0
+      },
+      "duplicate_findings": 0
+    }
+  }
+}

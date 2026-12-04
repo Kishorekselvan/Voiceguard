@@ -1,0 +1,272 @@
+{
+  "benchmark_suite_id": "a0f77b6fcc34",
+  "timestamp_utc": "2026-12-04T15:25:17.194739+00:00",
+  "profile": "smoke",
+  "api_url": "http://127.0.0.1:8000",
+  "machine": {
+    "os": "Windows 11",
+    "python": "3.14.10",
+    "cpu_count_logical": 16,
+    "ram_total_mb": 16068.7,
+    "ram_available_mb": 1604.5,
+    "docker_version": "Docker version 29.10.1, build c48360f",
+    "git_commit_sha": "e54ee97"
+  },
+  "stages": [
+    {
+      "benchmark_run_id": "f0434dbb6cb5",
+      "stage": "stage1_smoke",
+      "workload_mode": "deterministic",
+      "target_rps": null,
+      "users": 10,
+      "spawn_rate": 5,
+      "configured_duration_s": 15,
+      "locust_exit_code": 0,
+      "locust_stderr_tail": [],
+      "locust_requests": 696,
+      "http_failure_rate_pct": 0.0,
+      "api_rps": 47.62,
+      "api_latency_ms": {
+        "p50": 57.0,
+        "p90": 200.0,
+        "p95": 230.0,
+        "p99": 280.0,
+        "max": 306.4390999998068
+      },
+      "throughput": {
+        "measurement_window_s": 17.38,
+        "e2e_completion_duration_s": 23.97,
+        "offered_events_per_sec": 31.93,
+        "accepted_events_per_sec": 29.22,
+        "unique_accepted_events_per_sec": 29.22,
+        "completed_in_window_events_per_sec": 18.58,
+        "e2e_audited_events_per_sec": 21.2,
+        "failed_events_per_sec": 0.0,
+        "pending_at_window_end": 185
+      },
+      "successfully_audited_pct": 100.0,
+      "kafka_lag": {
+        "during_run_samples": [
+          {
+            "elapsed_s": 6.49,
+            "total_lag": 72
+          },
+          {
+            "elapsed_s": 13.63,
+            "total_lag": 178
+          }
+        ],
+        "peak_during_run": 178,
+        "after_drain": {
+          "available": true,
+          "total_lag": 0,
+          "partitions": [
+            {
+              "group": "voiceguard-audit-workers",
+              "topic": "voiceguard.call-events-retry",
+              "partition": 2,
+              "current_offset": 1,
+              "log_end_offset": 1,
+              "lag": 0
+            },
+            {
+              "group": "voiceguard-audit-workers",
+              "topic": "voiceguard.call-events-retry",
+              "partition": 0,
+              "current_offset": null,
+              "log_end_offset": 0,
+              "lag": 0
+            },
+            {
+              "group": "voiceguard-audit-workers",
+              "topic": "voiceguard.call-events-retry",
+              "partition": 1,
+              "current_offset": 1,
+              "log_end_offset": 1,
+              "lag": 0
+            },
+            {
+              "group": "voiceguard-audit-workers",
+              "topic": "voiceguard.call-events",
+              "partition": 2,
+              "current_offset": 206,
+              "log_end_offset": 206,
+              "lag": 0
+            },
+            {
+              "group": "voiceguard-audit-workers",
+              "topic": "voiceguard.call-events",
+              "partition": 1,
+              "current_offset": 352,
+              "log_end_offset": 352,
+              "lag": 0
+            },
+            {
+              "group": "voiceguard-audit-workers",
+              "topic": "voiceguard.call-events",
+              "partition": 0,
+              "current_offset": 459,
+              "log_end_offset": 459,
+              "lag": 0
+            }
+          ]
+        }
+      },
+      "infrastructure": {
+        "available": true,
+        "containers": [
+          {
+            "container": "voiceguard-ai-worker",
+            "cpu_percent": "0.49%",
+            "mem_usage": "80.17MiB / 1.915GiB",
+            "mem_percent": "4.09%",
+            "net_io": "97.9kB / 108kB",
+            "pids": "8"
+          },
+          {
+            "container": "voiceguard-outbox",
+            "cpu_percent": "2.80%",
+            "mem_usage": "73.35MiB / 1.915GiB",
+            "mem_percent": "3.74%",
+            "net_io": "13.6MB / 21.5MB",
+            "pids": "4"
+          },
+          {
+            "container": "voiceguard-worker",
+            "cpu_percent": "65.08%",
+            "mem_usage": "64.43MiB / 1.915GiB",
+            "mem_percent": "3.29%",
+            "net_io": "42.1MB / 8.43MB",
+            "pids": "8"
+          },
+          {
+            "container": "voiceguard-api",
+            "cpu_percent": "7.08%",
+            "mem_usage": "73.48MiB / 1.915GiB",
+            "mem_percent": "3.75%",
+            "net_io": "13.4MB / 14.1MB",
+            "pids": "15"
+          },
+          {
+            "container": "voiceguard-kafka",
+            "cpu_percent": "63.02%",
+            "mem_usage": "230.4MiB / 1.915GiB",
+            "mem_percent": "11.75%",
+            "net_io": "2.99MB / 3.98MB",
+            "pids": "133"
+          },
+          {
+            "container": "voiceguard-postgres",
+            "cpu_percent": "35.17%",
+            "mem_usage": "85.64MiB / 1.915GiB",
+            "mem_percent": "4.37%",
+            "net_io": "36.3MB / 64.6MB",
+            "pids": "19"
+          },
+          {
+            "container": "voiceguard-ollama",
+            "cpu_percent": "0.00%",
+            "mem_usage": "114.6MiB / 1.915GiB",
+            "mem_percent": "5.84%",
+            "net_io": "68kB / 23.1kB",
+            "pids": "14"
+          }
+        ],
+        "health": [
+          {
+            "service": "ai-worker",
+            "state": "running",
+            "health": ""
+          },
+          {
+            "service": "api",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "kafka",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "ollama",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "outbox",
+            "state": "running",
+            "health": ""
+          },
+          {
+            "service": "postgres",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "worker",
+            "state": "running",
+            "health": ""
+          }
+        ]
+      },
+      "db_metrics": {
+        "pg_probe_ms": 1.745,
+        "db_connections_total": 15,
+        "db_connections_active": 1,
+        "db_connections_lock_waiting": 0,
+        "calls_count": 10,
+        "unique_persisted_events": 508,
+        "events_processed": 508,
+        "events_pending": 0,
+        "events_dlq": 0,
+        "outbox_pending": 0,
+        "outbox_retry_pending": 0,
+        "outbox_failed": 0,
+        "processing_failures": 0,
+        "audit_runs_count": 508,
+        "worker_latency_ms": {
+          "p50": 16.36,
+          "p90": 32.71,
+          "p95": 41.24,
+          "p99": 80.76,
+          "max": 148.97
+        },
+        "queue_wait_ms": {
+          "p50": 6765.3,
+          "p95": 7663.01
+        },
+        "e2e_latency_ms": {
+          "p50": 6782.27,
+          "p90": 7567.91,
+          "p95": 7675.65,
+          "p99": 7817.63,
+          "max": 7957.86
+        },
+        "ai_tasks": {
+          "total": 0,
+          "completed": 0,
+          "inconclusive_or_failed": 0,
+          "pending": 0,
+          "retry_sum": 0,
+          "latency_ms": {
+            "p50": null,
+            "p90": null,
+            "p95": null,
+            "p99": null,
+            "max": null
+          }
+        },
+        "outcome_breakdown": {
+          "non_compliant": 127,
+          "compliant": 381,
+          "needs_review": 0,
+          "inconclusive": 0,
+          "pending": 0
+        },
+        "duplicate_findings": 0
+      }
+    }
+  ],
+  "fault_recovery": null
+}

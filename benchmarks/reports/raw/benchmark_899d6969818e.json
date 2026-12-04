@@ -1,0 +1,220 @@
+{
+  "benchmark_suite_id": "899d6969818e",
+  "timestamp_utc": "2026-12-04T15:27:23.863160+00:00",
+  "profile": "sustained",
+  "api_url": "http://127.0.0.1:8000",
+  "machine": {
+    "os": "Windows 11",
+    "python": "3.14.10",
+    "cpu_count_logical": 16,
+    "ram_total_mb": 16068.7,
+    "ram_available_mb": 1630.9,
+    "docker_version": "Docker version 29.10.1, build c48360f",
+    "git_commit_sha": "e54ee97"
+  },
+  "stages": [
+    {
+      "benchmark_run_id": "226b4859e7f9",
+      "stage": "sustained_116rps",
+      "workload_mode": "hybrid",
+      "target_rps": 116.0,
+      "users": 40,
+      "spawn_rate": 10,
+      "configured_duration_s": 20,
+      "locust_exit_code": 0,
+      "locust_stderr_tail": [],
+      "locust_requests": 386,
+      "http_failure_rate_pct": 0.0,
+      "api_rps": 19.55,
+      "api_latency_ms": {
+        "p50": 920.0,
+        "p90": 2500.0,
+        "p95": 9000.0,
+        "p99": 9600.0,
+        "max": 9788.276799999949
+      },
+      "throughput": {
+        "measurement_window_s": 24.03,
+        "e2e_completion_duration_s": 92.37,
+        "offered_events_per_sec": 12.23,
+        "accepted_events_per_sec": 11.94,
+        "unique_accepted_events_per_sec": 12.65,
+        "completed_in_window_events_per_sec": 0.71,
+        "e2e_audited_events_per_sec": 0.27,
+        "failed_events_per_sec": 0.0,
+        "pending_at_window_end": 287
+      },
+      "successfully_audited_pct": 8.22,
+      "kafka_lag": {
+        "during_run_samples": [
+          {
+            "elapsed_s": 24.03,
+            "total_lag": null
+          }
+        ],
+        "peak_during_run": null,
+        "after_drain": {
+          "available": false,
+          "total_lag": null,
+          "partitions": [],
+          "error": "Command '['docker', 'compose', 'exec', '-T', 'kafka', '/opt/kafka/bin/kafka-consumer-groups.sh', '--bootstrap-server', 'localhost:19092', '--describe', '--group', 'voiceguard-audit-workers']' timed out after 8 seconds"
+        }
+      },
+      "infrastructure": {
+        "available": true,
+        "containers": [
+          {
+            "container": "voiceguard-ai-worker",
+            "cpu_percent": "1.09%",
+            "mem_usage": "21.73MiB / 1.915GiB",
+            "mem_percent": "1.11%",
+            "net_io": "193kB / 224kB",
+            "pids": "8"
+          },
+          {
+            "container": "voiceguard-outbox",
+            "cpu_percent": "21.81%",
+            "mem_usage": "25.04MiB / 1.915GiB",
+            "mem_percent": "1.28%",
+            "net_io": "14.5MB / 22.9MB",
+            "pids": "4"
+          },
+          {
+            "container": "voiceguard-worker",
+            "cpu_percent": "0.63%",
+            "mem_usage": "18.93MiB / 1.915GiB",
+            "mem_percent": "0.97%",
+            "net_io": "49.9MB / 9.58MB",
+            "pids": "8"
+          },
+          {
+            "container": "voiceguard-api",
+            "cpu_percent": "136.25%",
+            "mem_usage": "91.57MiB / 1.915GiB",
+            "mem_percent": "4.67%",
+            "net_io": "16.6MB / 18.6MB",
+            "pids": "55"
+          },
+          {
+            "container": "voiceguard-kafka",
+            "cpu_percent": "156.31%",
+            "mem_usage": "269.3MiB / 1.915GiB",
+            "mem_percent": "13.73%",
+            "net_io": "3.45MB / 4.4MB",
+            "pids": "155"
+          },
+          {
+            "container": "voiceguard-postgres",
+            "cpu_percent": "65.17%",
+            "mem_usage": "95.84MiB / 1.915GiB",
+            "mem_percent": "4.89%",
+            "net_io": "42.7MB / 75.7MB",
+            "pids": "39"
+          },
+          {
+            "container": "voiceguard-ollama",
+            "cpu_percent": "49.97%",
+            "mem_usage": "604.9MiB / 1.915GiB",
+            "mem_percent": "30.85%",
+            "net_io": "72.1kB / 24kB",
+            "pids": "34"
+          }
+        ],
+        "health": [
+          {
+            "service": "ai-worker",
+            "state": "running",
+            "health": ""
+          },
+          {
+            "service": "api",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "kafka",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "ollama",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "outbox",
+            "state": "running",
+            "health": ""
+          },
+          {
+            "service": "postgres",
+            "state": "running",
+            "health": "healthy"
+          },
+          {
+            "service": "worker",
+            "state": "running",
+            "health": ""
+          }
+        ]
+      },
+      "db_metrics": {
+        "pg_probe_ms": 1.972,
+        "db_connections_total": 15,
+        "db_connections_active": 2,
+        "db_connections_lock_waiting": 0,
+        "calls_count": 40,
+        "unique_persisted_events": 304,
+        "events_processed": 25,
+        "events_pending": 279,
+        "events_dlq": 0,
+        "outbox_pending": 0,
+        "outbox_retry_pending": 0,
+        "outbox_failed": 0,
+        "processing_failures": 3,
+        "audit_runs_count": 25,
+        "worker_latency_ms": {
+          "p50": 18.45,
+          "p90": 25.31,
+          "p95": 111.25,
+          "p99": 44459.53,
+          "max": 58457.48
+        },
+        "queue_wait_ms": {
+          "p50": 228.69,
+          "p95": 75144.09
+        },
+        "e2e_latency_ms": {
+          "p50": 279.8,
+          "p90": 75163.12,
+          "p95": 75167.73,
+          "p99": 75238.83,
+          "max": 75260.98
+        },
+        "ai_tasks": {
+          "total": 0,
+          "completed": 0,
+          "inconclusive_or_failed": 0,
+          "pending": 0,
+          "retry_sum": 0,
+          "latency_ms": {
+            "p50": null,
+            "p90": null,
+            "p95": null,
+            "p99": null,
+            "max": null
+          }
+        },
+        "outcome_breakdown": {
+          "non_compliant": 3,
+          "compliant": 21,
+          "needs_review": 0,
+          "inconclusive": 1,
+          "pending": 0
+        },
+        "duplicate_findings": 0
+      }
+    }
+  ],
+  "fault_recovery": null
+}

@@ -1,6 +1,5 @@
 """Dedicated AI review worker consuming voiceguard.ai-review / durable AIReviewTask queue."""
 
-import json
 import signal
 import time
 from datetime import UTC, datetime, timedelta
@@ -338,11 +337,10 @@ def run_ai_worker_loop(
     logger.info("Starting VoiceGuard AI review worker loop")
     try:
         while running:
-            raw_msg = consumer.poll(timeout=0.5)
-            if raw_msg is not None and raw_msg.value() is not None:
+            msg = consumer.poll_message(timeout_seconds=0.5)
+            if msg is not None and isinstance(msg.value, dict):
                 try:
-                    payload = json.loads(raw_msg.value().decode("utf-8"))
-                    ai_task_id = payload.get("ai_task_id")
+                    ai_task_id = msg.value.get("ai_task_id")
                     if ai_task_id:
                         with session_factory() as session:
                             process_ai_review_task(
@@ -355,7 +353,9 @@ def run_ai_worker_loop(
                 except Exception as exc:  # noqa: BLE001
                     logger.error("AI worker message error", extra={"extra_data": {"error": str(exc)}})
                 finally:
-                    consumer.commit(raw_msg)
+                    consumer.commit(msg)
+            elif msg is not None:
+                consumer.commit(msg)
             else:
                 with session_factory() as session:
                     publish_pending_ai_review_tasks(session, producer, settings)

@@ -59,7 +59,16 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 
 - **Deterministic Stack**: `docker compose up --build` (set `AI_ENABLED=false`, `AI_REQUIRED=false` for deterministic-only mode)
 - **Full AI Stack (Dockerized Ollama)**: `docker compose --profile ai up --build`
-- **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [DOCKER_OLLAMA.md](DOCKER_OLLAMA.md)
+- **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [DOCKER_OLLAMA.md](DOCKER_OLLAMA.md) | [BENCHMARKS.md](BENCHMARKS.md)
+
+### Benchmarking (Run-ID Isolated)
+```powershell
+python -m benchmarks.run --profile smoke
+python -m benchmarks.run --profile fault-recovery
+python -m benchmarks.run --profile sustained --rate 116 --duration 900
+python -m benchmarks.run --profile burst --rate 1160 --duration 180
+```
+Latest measured `smoke` baseline (`1.915 GiB` Docker VM, deterministic): `508/508` (`100.0%`) audited, `0` DLQ, `0` duplicates, `0` lag after drain, `18.58` completed-in-window ev/s (`21.20` E2E ev/s), API P95 `230 ms`, Worker P50 `16.36 ms`.
 
 ## Policy Catalog (Prototype Assumptions, `2026.12.04-v4`)
 
