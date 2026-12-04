@@ -69,6 +69,17 @@ make run
 ```
 *(Or on Windows without `make`: `bash scripts/run_eval.sh` — builds backend + frontend, runs the sample audit in ~23s, prints `VoiceGuard Dashboard: http://127.0.0.1:8080`, and keeps the stack running. Stop with `make down`.)*
 
+### Dashboard Login (Prototype Dev/Test Tokens)
+These are **prototype local testing tokens** (replace before any non-local deployment):
+- **Fresh clone (no `.env`, `docker-compose.yml` defaults):**
+  - Reviewer Token: `dev-reviewer-token`
+  - Transcript Ingestion Token: `dev-ingest-token`
+  - Workflow Operations Token: `dev-workflow-token`
+- **If `.env` was copied from `.env.example`:**
+  - Reviewer Token: `change-me-local-reviewer-token`
+  - Transcript Ingestion Token: `change-me-local-ingest-token`
+  - Workflow Operations Token: `change-me-local-workflow-token`
+
 ## AI Review
 
 1. **Hosted Cloudflare AI Proxy by Default**: VoiceGuard uses `https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1` (`AI_PROVIDER=openai_compatible`, `AI_ENABLED=true`, `AI_REQUIRED=false`).
