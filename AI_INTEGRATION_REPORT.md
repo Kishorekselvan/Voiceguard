@@ -11,7 +11,6 @@
    - Configured via `OLLAMA_GUARD_MODEL=llama-guard3:1b`, `OLLAMA_GUARD_ENABLED=true`, `GUARD_REQUIRED_FOR_SAFETY=true`.
    - Maps Llama Guard 3 categories (`S1`, `S2`, `S5`, `S7`, `S10`, `S11`, `S12`, `S13`) via `LLAMA_GUARD_CATEGORY_MAP` to VoiceGuard policies (`P05`, `P01`, `P06`).
    - Stored separately in `AIReviewTask.safety_classification` and `AuditRun.ai_guard_status`.
-3. **Host Ollama Verification**:
-   - `check_ollama_readiness` confirmed local Ollama reachable at `http://127.0.0.1:11434` with `installed_models: ["gemma3:4b", "llama3:latest"]`.
-   - Live inference test with installed `llama3:latest` returned `AIStatus.SAFE` in `49378.964 ms` (`error=None`).
-   - **Model Tag Note**: `llama3.2:3b` and `llama-guard3:1b` were NOT pre-pulled on the host (`context_model_available=false`, `guard_model_available=false` for those tags) and were intentionally not auto-downloaded; live inference for those exact model tags was not run.
+3. **Host Ollama & Docker Verification**:
+   - `check_ollama_readiness` and Docker `GET /api/v1/monitoring/ollama` both confirmed local Ollama reachable with `installed_models: ["llama-guard3:1b", "llama3.2:3b", "gemma3:4b", "llama3:latest"]`, `context_model_available: true` (`llama3.2:3b`), and `guard_model_available: true` (`llama-guard3:1b`).
+   - Live `OllamaAuditClient.evaluate_context` inference with `llama3.2:3b` + `llama-guard3:1b` returned `AIStatus.VIOLATION_SUSPECTED`, `guard_status="UNSAFE"`, `confidence=0.8`, `latency_ms=32477.744`, `error=None`.

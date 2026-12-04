@@ -19,9 +19,8 @@
    - Stack: `postgres`, `kafka`, `api`, `outbox`, `worker`, `ai-worker` (all 6 healthy).
    - Command: `.venv\Scripts\python.exe -m pytest tests/integration -v`
    - Result: `4 passed` (`5.17s`).
-6. **Live Host Ollama Smoke Check**:
-   - `check_ollama_readiness`: `reachable: true`, `installed_models: ["gemma3:4b", "llama3:latest"]`.
-   - `evaluate_ambiguous_turn` (`llama3:latest`): `SAFE`, `49378.964 ms`.
-   - `llama3.2:3b` and `llama-guard3:1b` tags: not pulled on host; live inference with those tags not run (covered via `httpx.MockTransport` unit tests).
+6. **Live Host & Docker Ollama Verification (`llama3.2:3b` + `llama-guard3:1b`)**:
+   - `check_ollama_readiness` and Docker `GET /api/v1/monitoring/ollama`: `reachable: true`, `context_model_available: true` (`llama3.2:3b`), `guard_model_available: true` (`llama-guard3:1b`), `installed_models: ["llama-guard3:1b", "llama3.2:3b", "gemma3:4b", "llama3:latest"]`.
+   - Live `evaluate_context` (`llama3.2:3b` + `llama-guard3:1b`): `AIStatus.VIOLATION_SUSPECTED`, `guard_status="UNSAFE"`, `32477.744 ms`, `error=None`.
 7. **Live Smoke Benchmark (`scripts/run_benchmark.py --profile smoke`)**:
    - `563` Locust requests, `0.0%` HTTP failure rate, `415/415` (`100.0%`) audited, `0` DLQ, `0` outbox failures, `0` Kafka consumer lag, `0` duplicate findings, `41.83` API RPS (`P95=290.0ms`, `P99=410.0ms`).
