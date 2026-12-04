@@ -28,11 +28,10 @@ def main() -> int:
     parser.add_argument("--raw-dir", type=str, default="datasets/raw")
     parser.add_argument("--policy-file", type=str, default="policies/policies.yaml")
     parser.add_argument("--use-stt", action="store_true", help="Transcribe Nemotron audio via faster-whisper")
-    parser.add_argument("--disable-ai", action="store_true", help="Run without invoking local Ollama")
+    parser.add_argument("--disable-ai", action="store_true", help="Run without invoking Groq Cloud API")
     args = parser.parse_args()
 
     settings = Settings(
-        ollama_base_url="http://127.0.0.1:11434",
         ai_required=not args.disable_ai and args.mode != "rules",
         ai_enabled=not args.disable_ai and args.mode != "rules",
         guard_required_for_safety=not args.disable_ai and args.mode != "rules",

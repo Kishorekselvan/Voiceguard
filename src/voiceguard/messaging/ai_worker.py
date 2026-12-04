@@ -23,7 +23,7 @@ from voiceguard.evaluation.evaluator import (
     validate_llm_result,
 )
 from voiceguard.llm.context_builder import build_conversation_context
-from voiceguard.llm.ollama_client import OllamaAuditClient
+from voiceguard.llm.groq_client import GroqAuditClient
 from voiceguard.messaging.kafka_client import (
     ConfluentKafkaConsumer,
     ConfluentKafkaProducer,
@@ -94,11 +94,11 @@ def process_ai_review_task(
     session: Session,
     ai_task_id: str,
     settings: Settings,
-    llm_client: OllamaAuditClient | None = None,
+    llm_client: GroqAuditClient | None = None,
     producer: MessageProducer | None = None,
     now: datetime | None = None,
 ) -> AIReviewTask:
-    """Execute Phase 1->2->3 contextual AI & Llama Guard evaluation for a durable AIReviewTask."""
+    """Execute Phase 1->2->3 contextual AI & Safeguard evaluation for a durable AIReviewTask."""
     cur_time = now or datetime.now(UTC)
     task = session.get(AIReviewTask, ai_task_id)
     if task is None:
@@ -170,8 +170,8 @@ def process_ai_review_task(
     )
     session.commit()
 
-    # Phase 2: External Ollama + Llama Guard inference OUTSIDE DB locks
-    client = llm_client or OllamaAuditClient(settings)
+    # Phase 2: External Groq Cloud API inference OUTSIDE DB locks
+    client = llm_client or GroqAuditClient(settings)
     raw_llm = client.evaluate_context(ctx)
     policy_evidence_map: dict[str, list[str]] = {}
     for f in det_result.findings:
@@ -241,7 +241,7 @@ def process_ai_review_task(
         return task_final
 
     final_status, ai_status = aggregate_decision(
-        det_result, validated_llm, guard_enabled=settings.ollama_guard_enabled
+        det_result, validated_llm, guard_enabled=settings.groq_guard_enabled
     )
     task_final.contextual_verdict = (
         validated_llm.payload.verdict if validated_llm.payload else validated_llm.ai_status.value
@@ -333,7 +333,7 @@ def run_ai_worker_loop(
         group_id=f"{settings.kafka_consumer_group}-ai",
         topics=[settings.kafka_topic_ai_review],
     )
-    llm_client = OllamaAuditClient(settings)
+    llm_client = GroqAuditClient(settings)
     logger.info("Starting VoiceGuard AI review worker loop")
     try:
         while running:

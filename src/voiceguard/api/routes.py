@@ -32,7 +32,7 @@ from voiceguard.ingestion.service import (
     ingest_workflow_event,
     resolve_call_reviews,
 )
-from voiceguard.llm.ollama_client import check_ollama_readiness
+from voiceguard.llm.groq_client import check_ai_readiness
 from voiceguard.messaging.outbox_publisher import recover_outbox_events
 from voiceguard.observability.logging import redact_sensitive_text
 from voiceguard.observability.metrics import collect_metrics
@@ -434,13 +434,36 @@ def list_ai_reviews(
     ]
 
 
+@router.get("/api/v1/monitoring/ai", tags=["monitoring"])
+def get_ai_monitoring(
+    request: Request,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> dict[str, object]:
+    """Check AI provider connectivity, configured models, and task queue metrics for monitoring."""
+    readiness = check_ai_readiness(request.app.state.settings)
+    metrics = collect_metrics(db)
+    readiness.update(
+        {
+            "ai_enabled": request.app.state.settings.ai_enabled,
+            "ai_required": request.app.state.settings.ai_required,
+            "pending_ai_tasks": metrics.ai_pending_evaluations,
+            "completed_ai_tasks": metrics.ai_completed_evaluations,
+            "failed_ai_tasks": metrics.ai_failed_evaluations,
+            "avg_latency_ms": metrics.ai_avg_latency_ms,
+        }
+    )
+    return readiness
+
+
 @router.get("/api/v1/monitoring/ollama", tags=["monitoring"])
 def get_ollama_monitoring(
     request: Request,
+    db: Session = Depends(get_db),
     _role: str = Depends(require_reviewer_auth),
 ) -> dict[str, object]:
-    """Check host Ollama connectivity and installed model tags for the monitoring dashboard."""
-    return check_ollama_readiness(request.app.state.settings)
+    """Backward-compatible alias for /api/v1/monitoring/ai."""
+    return get_ai_monitoring(request=request, db=db, _role=_role)
 
 
 @router.get("/api/v1/calls/{call_id}", response_model=CallSummaryOut, tags=["audits"])

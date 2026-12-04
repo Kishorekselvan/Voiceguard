@@ -25,7 +25,7 @@ from voiceguard.detection.engine import (
     evaluate_event_deterministically,
 )
 from voiceguard.llm.context_builder import BuiltConversationContext, build_conversation_context
-from voiceguard.llm.ollama_client import LLMReviewResult, OllamaAuditClient
+from voiceguard.llm.groq_client import GroqAuditClient, LLMReviewResult
 from voiceguard.observability.logging import get_logger
 from voiceguard.policies.registry import (
     MissingPolicySnapshotError,
@@ -346,7 +346,7 @@ def process_transcript_event(
     event_id: str,
     bundle: PolicyBundle,
     settings: Settings,
-    llm_client: OllamaAuditClient | None = None,
+    llm_client: GroqAuditClient | None = None,
     defer_ai_review: bool = False,
 ) -> AuditRun:
     """Audit a single transcript event with short lock-free LLM execution and durable outbox."""
@@ -500,11 +500,11 @@ def process_transcript_event(
         if det_result.needs_ai_review and defer_ai_review and ai_mandatory:
             llm_result = LLMReviewResult(
                 ai_status=AIStatus.PENDING,
-                model=getattr(settings, "ollama_context_model", None) or settings.ollama_model,
+                model=settings.groq_context_model,
                 prompt_version=settings.ai_prompt_version,
             )
         elif det_result.needs_ai_review and ai_mandatory:
-            client = llm_client or OllamaAuditClient(settings)
+            client = llm_client or GroqAuditClient(settings)
             flagged_ids = sorted({f.policy_id for f in det_result.findings})
             if hasattr(client, "evaluate_context"):
                 raw_llm = client.evaluate_context(built_ctx)
@@ -538,7 +538,7 @@ def process_transcript_event(
             )
 
         final_status, ai_status = aggregate_decision(
-            det_result, llm_result, guard_enabled=settings.ollama_guard_enabled
+            det_result, llm_result, guard_enabled=settings.groq_guard_enabled
         )
 
         # ── PHASE 3: Short transaction with optimistic generation guard + atomic AuditResultOutbox ──
@@ -666,7 +666,7 @@ def process_transcript_event(
             )
         )
     elif (
-        settings.ollama_guard_enabled
+        settings.groq_guard_enabled
         and llm_result is not None
         and llm_result.guard_status == "UNSAFE"
         and not det_result.findings
@@ -710,7 +710,7 @@ def process_transcript_event(
             review_purpose="EVENT_CONTEXTUAL",
             context_digest=built_ctx.context_digest,
             status="PENDING",
-            model_name=getattr(settings, "ollama_context_model", None) or settings.ollama_model,
+            model_name=settings.groq_context_model,
             prompt_version=settings.ai_prompt_version,
         )
         session.add(ai_task)
@@ -766,7 +766,7 @@ def evaluate_call_completion(
     call_id: str,
     bundle: PolicyBundle,
     settings: Settings,
-    llm_client: OllamaAuditClient | None = None,
+    llm_client: GroqAuditClient | None = None,
 ) -> dict[str, object]:
     """Explicit conversation-level validation across the final immutable event sequence."""
     call = session.get(Call, call_id)
@@ -863,7 +863,7 @@ def evaluate_call_completion(
         review_purpose="CONVERSATION_COMPLETION",
         context_digest=ctx.context_digest,
         status="PENDING",
-        model_name=getattr(settings, "ollama_context_model", None) or settings.ollama_model,
+        model_name=settings.groq_context_model,
         prompt_version=settings.ai_prompt_version,
     )
     session.add(task)

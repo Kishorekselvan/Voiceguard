@@ -12,12 +12,16 @@ from voiceguard.schemas.events import AIStatus
 def _ai_settings(enabled: bool = True) -> Settings:
     return Settings(
         database_url="sqlite+pysqlite:///:memory:",
+        ai_provider="groq",
         ai_enabled=enabled,
         ai_required=enabled,
-        ollama_base_url="http://localhost:11434",
-        ollama_model="llama3.2:3b",
-        ollama_max_retries=1,
-        ollama_timeout_seconds=2.0,
+        groq_api_key="gsk_test_dummy_key",
+        groq_context_model="openai/gpt-oss-20b",
+        groq_guard_model="openai/gpt-oss-safeguard-20b",
+        groq_guard_enabled=False,
+        groq_max_retries=1,
+        groq_retry_base_seconds=0.01,
+        groq_timeout_seconds=2.0,
     )
 
 
@@ -33,14 +37,23 @@ def test_llm_valid_structured_json_response() -> None:
         return httpx.Response(
             200,
             json={
-                "response": json.dumps(
+                "choices": [
                     {
-                        "verdict": "VIOLATION",
-                        "confidence": 0.91,
-                        "policy_id": "P04",
-                        "rationale": "Agent promised definite loan approval without underwriting caveat.",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "VIOLATION",
+                                    "confidence": 0.91,
+                                    "policy_id": "P04",
+                                    "rationale": (
+                                        "Agent promised definite loan approval without underwriting caveat."
+                                    ),
+                                }
+                            )
+                        }
                     }
-                )
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
             },
         )
 
@@ -49,12 +62,15 @@ def test_llm_valid_structured_json_response() -> None:
     assert res.ai_status == AIStatus.VIOLATION_SUSPECTED
     assert res.payload is not None
     assert res.payload.policy_id == "P04"
-    assert res.model == "llama3.2:3b"
+    assert res.model == "openai/gpt-oss-20b"
 
 
 def test_llm_malformed_json_returns_inconclusive() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"response": "Sure! Here is my opinion: not json"})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Sure! Here is my opinion: not json"}}]},
+        )
 
     client = OllamaAuditClient(_ai_settings(), transport=httpx.MockTransport(handler))
     res = client.evaluate_ambiguous_turn("agent", "Definitely approved.", ["P04"])

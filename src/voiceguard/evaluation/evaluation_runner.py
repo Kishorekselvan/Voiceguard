@@ -21,7 +21,7 @@ from voiceguard.evaluation.metrics import (
     compute_offline_metrics,
 )
 from voiceguard.llm.context_builder import build_conversation_context
-from voiceguard.llm.ollama_client import LLMReviewResult, OllamaAuditClient
+from voiceguard.llm.groq_client import GroqAuditClient, LLMReviewResult
 from voiceguard.observability.logging import get_logger
 from voiceguard.policies.registry import PolicyBundle
 from voiceguard.schemas.events import AIStatus, AuditStatus
@@ -55,7 +55,7 @@ class OfflineEvaluationRunner:
         self,
         bundle: PolicyBundle,
         settings: Settings,
-        llm_client: OllamaAuditClient | None = None,
+        llm_client: GroqAuditClient | None = None,
     ) -> None:
         self.bundle = bundle
         self.settings = settings
@@ -119,7 +119,7 @@ class OfflineEvaluationRunner:
                     error="AI disabled during offline evaluation",
                 )
             else:
-                client = self.llm_client or OllamaAuditClient(self.settings)
+                client = self.llm_client or GroqAuditClient(self.settings)
                 built_ctx = build_conversation_context(
                     call_id=sample.conversation_id,
                     current_turn=last_turn,
@@ -166,7 +166,7 @@ class OfflineEvaluationRunner:
                 policy_versions=self.bundle.version_map(),
             )
             guard_on = bool(
-                self.settings.ollama_guard_enabled
+                self.settings.groq_guard_enabled
                 or getattr(self.settings, "guard_required_for_safety", False)
             )
             final_status, _agg_ai = aggregate_decision(det_for_agg, llm_result, guard_enabled=guard_on)
@@ -223,12 +223,8 @@ class OfflineEvaluationRunner:
             mode=mode,
             evaluated_at_utc=datetime.now(UTC).isoformat(),
             policy_bundle_version=self.bundle.bundle_version,
-            ai_context_model=(
-                getattr(self.settings, "ollama_context_model", None) or self.settings.ollama_model
-            )
-            if mode in ("ai", "hybrid")
-            else None,
-            ai_guard_model=self.settings.ollama_guard_model if mode in ("ai", "hybrid") else None,
+            ai_context_model=self.settings.groq_context_model if mode in ("ai", "hybrid") else None,
+            ai_guard_model=self.settings.groq_guard_model if mode in ("ai", "hybrid") else None,
             config={
                 "split": split,
                 "limit": limit,

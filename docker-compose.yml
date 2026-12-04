@@ -93,16 +93,19 @@ services:
       API_INGEST_TOKEN: ${API_INGEST_TOKEN:-dev-ingest-token}
       API_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       API_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
+      AI_PROVIDER: ${AI_PROVIDER:-groq}
       AI_REQUIRED: ${AI_REQUIRED:-true}
       AI_ENABLED: ${AI_ENABLED:-true}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
-      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
-      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
-      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
-      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120.0}
-      OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-4}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_CONTEXT_MODEL: ${GROQ_CONTEXT_MODEL:-openai/gpt-oss-20b}
+      GROQ_GUARD_MODEL: ${GROQ_GUARD_MODEL:-openai/gpt-oss-safeguard-20b}
+      GROQ_GUARD_ENABLED: ${GROQ_GUARD_ENABLED:-true}
+      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30.0}
+      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
+      GROQ_MAX_CONCURRENCY: ${GROQ_MAX_CONCURRENCY:-1}
+      GROQ_GUARD_MAX_CONCURRENCY: ${GROQ_GUARD_MAX_CONCURRENCY:-1}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
       STT_ENABLED: ${STT_ENABLED:-true}
@@ -113,8 +116,6 @@ services:
       REDIS_ENABLED: ${REDIS_ENABLED:-false}
       REDIS_URL: redis://redis:6379/0
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-20000}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -154,60 +155,25 @@ services:
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       POLICY_FILE_PATH: policies/policies.yaml
+      AI_PROVIDER: ${AI_PROVIDER:-groq}
       AI_REQUIRED: ${AI_REQUIRED:-true}
       AI_ENABLED: ${AI_ENABLED:-true}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
-      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
-      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
-      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
-      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120.0}
-      OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-4}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_CONTEXT_MODEL: ${GROQ_CONTEXT_MODEL:-openai/gpt-oss-20b}
+      GROQ_GUARD_MODEL: ${GROQ_GUARD_MODEL:-openai/gpt-oss-safeguard-20b}
+      GROQ_GUARD_ENABLED: ${GROQ_GUARD_ENABLED:-true}
+      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30.0}
+      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
+      GROQ_MAX_CONCURRENCY: ${GROQ_MAX_CONCURRENCY:-1}
+      GROQ_GUARD_MAX_CONCURRENCY: ${GROQ_GUARD_MAX_CONCURRENCY:-1}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-  ollama:
-    image: ollama/ollama:latest
-    container_name: voiceguard-ollama
-    profiles: ["ai"]
-    restart: unless-stopped
-    expose:
-      - "11434"
-    environment:
-      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
-      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
-      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
-    volumes:
-      - ollama_data:/root/.ollama
-    healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 10s
-
-  ollama-init:
-    build: .
-    container_name: voiceguard-ollama-init
-    profiles: ["ai"]
-    command: ["python", "scripts/init_ollama_models.py"]
-    depends_on:
-      ollama:
-        condition: service_healthy
-    environment:
-      OLLAMA_BASE_URL: http://ollama:11434
-      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
-      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
-      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
-    restart: "no"
 
   ai-worker:
     build: .
     container_name: voiceguard-ai-worker
-    profiles: ["ai"]
     restart: unless-stopped
     command: ["python", "-m", "voiceguard.messaging.ai_worker"]
     depends_on:
@@ -215,28 +181,27 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
-      ollama-init:
-        condition: service_completed_successfully
     environment:
       APP_ENV: development
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
       KAFKA_TOPIC_AUDIT_RESULTS: voiceguard.audit-results
+      AI_PROVIDER: ${AI_PROVIDER:-groq}
       AI_REQUIRED: ${AI_REQUIRED:-true}
       AI_ENABLED: ${AI_ENABLED:-true}
       GUARD_REQUIRED_FOR_SAFETY: ${GUARD_REQUIRED_FOR_SAFETY:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
-      OLLAMA_CONTEXT_MODEL: ${OLLAMA_CONTEXT_MODEL:-llama3.2:3b}
-      OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
-      OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
-      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120.0}
-      OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-4}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_CONTEXT_MODEL: ${GROQ_CONTEXT_MODEL:-openai/gpt-oss-20b}
+      GROQ_GUARD_MODEL: ${GROQ_GUARD_MODEL:-openai/gpt-oss-safeguard-20b}
+      GROQ_GUARD_ENABLED: ${GROQ_GUARD_ENABLED:-true}
+      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30.0}
+      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
+      GROQ_MAX_CONCURRENCY: ${GROQ_MAX_CONCURRENCY:-1}
+      GROQ_GUARD_MAX_CONCURRENCY: ${GROQ_GUARD_MAX_CONCURRENCY:-1}
       AI_MAX_CONTEXT_TURNS: ${AI_MAX_CONTEXT_TURNS:-12}
       AI_PROMPT_VERSION: ${AI_PROMPT_VERSION:-v2.0.0}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
 
   demo:
     build: .
@@ -251,6 +216,7 @@ services:
         condition: service_started
     environment:
       VOICEGUARD_API_URL: http://api:8000
+      VOICEGUARD_INGEST_TOKEN: ${API_INGEST_TOKEN:-dev-ingest-token}
       VOICEGUARD_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       VOICEGUARD_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
       DEMO_SAMPLES_PATH: data/samples/synthetic_conversations.json
@@ -259,4 +225,3 @@ services:
 volumes:
   pg_data:
   kafka_data:
-  ollama_data:

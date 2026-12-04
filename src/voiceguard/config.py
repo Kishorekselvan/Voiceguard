@@ -59,18 +59,24 @@ class Settings(BaseSettings):
     # Policies
     policy_file_path: str = str(Path("policies") / "policies.yaml")
 
-    # Mandatory Contextual AI / Ollama & Llama Guard
+    # Mandatory Contextual AI / Groq Cloud API
+    ai_provider: str = "groq"
     ai_required: bool = True
     ai_enabled: bool = True
     guard_required_for_safety: bool = True
-    ollama_base_url: str = "http://host.docker.internal:11434"
-    ollama_model: str = "llama3.2:3b"
-    ollama_context_model: str = "llama3.2:3b"
-    ollama_guard_model: str = "llama-guard3:1b"
-    ollama_guard_enabled: bool = True
-    ollama_timeout_seconds: float = 15.0
-    ollama_max_retries: int = 2
-    ollama_max_concurrency: int = 4
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_context_model: str = "openai/gpt-oss-20b"
+    groq_guard_model: str = "openai/gpt-oss-safeguard-20b"
+    groq_guard_enabled: bool = True
+    groq_timeout_seconds: float = 30.0
+    groq_max_retries: int = 3
+    groq_max_concurrency: int = 1
+    groq_guard_max_concurrency: int = 1
+    groq_max_completion_tokens: int = 1024
+    groq_guard_max_completion_tokens: int = 1024
+    groq_retry_base_seconds: float = 1.0
+    groq_retry_max_seconds: float = 15.0
     ai_max_input_chars: int = 4000
     ai_max_context_turns: int = 12
     ai_queue_max_pending: int = 500
@@ -141,6 +147,10 @@ def validate_runtime_config(settings: Settings) -> None:
 
     if settings.redis_required and not settings.redis_enabled:
         raise ValueError("Production configuration has REDIS_REQUIRED=true but REDIS_ENABLED=false.")
+
+    if (settings.ai_enabled or settings.ai_required) and settings.ai_provider.lower() == "groq":
+        if not settings.groq_api_key or not settings.groq_api_key.strip():
+            raise ValueError("Production configuration requires GROQ_API_KEY when Groq AI is enabled.")
 
     if settings.rate_limit_requests_per_minute > 0 and (
         not settings.redis_enabled or not settings.rate_limit_fail_closed

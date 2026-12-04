@@ -165,10 +165,12 @@ def main() -> int:
                         json=wf_by_seq[seq_num],
                         headers=wf_headers,
                     )
-                    wf_resp.raise_for_status()
+                    if wf_resp.status_code != 409:
+                        wf_resp.raise_for_status()
                     print(
                         f"  [WORKFLOW] call={ev['call_id']} type={wf_by_seq[seq_num]['event_type']} "
-                        f"external_id={wf_by_seq[seq_num]['external_event_id']}"
+                        f"external_id={wf_by_seq[seq_num]['external_event_id']} "
+                        f"duplicate={wf_resp.status_code == 409}"
                     )
 
         deadline = time.time() + 90.0

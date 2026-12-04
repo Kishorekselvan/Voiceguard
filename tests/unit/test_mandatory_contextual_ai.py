@@ -75,10 +75,12 @@ def _settings(**overrides) -> Settings:
         api_workflow_token="workflow-secret-token-1234",
         ai_required=True,
         ai_enabled=True,
+        groq_api_key="gsk_test_dummy_key",
         guard_required_for_safety=True,
-        ollama_guard_enabled=True,
-        ollama_max_retries=1,
-        ollama_timeout_seconds=2.0,
+        groq_guard_enabled=True,
+        groq_max_retries=1,
+        groq_retry_base_seconds=0.01,
+        groq_timeout_seconds=2.0,
     )
     defaults.update(overrides)
     return Settings(**defaults)
@@ -165,7 +167,7 @@ def test_scenario_2_context_builder_pii_masking_no_future_turns_and_truncation(m
     assert "654321" not in ctx.turns[0].masked_text
 
     # Truncation under mandatory AI -> fail closed INCONCLUSIVE when deterministic isn't NON_COMPLIANT
-    cfg = _settings(ai_max_input_chars=40, ollama_max_retries=0)
+    cfg = _settings(ai_max_input_chars=40, groq_max_retries=0)
     with factory() as s:
         ingest_transcript_event(
             s,
@@ -185,13 +187,24 @@ def test_scenario_2_context_builder_pii_masking_no_future_turns_and_truncation(m
             lambda r: httpx.Response(
                 200,
                 json={
-                    "response": (
-                        "safe"
-                        if "llama-guard" in json.loads(r.content.decode()).get("model", "")
-                        else json.dumps(
-                            {"verdict": "SAFE", "confidence": 0.9, "policy_id": None, "rationale": "ok"}
-                        )
-                    )
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    json.dumps({"status": "SAFE", "category": "NONE"})
+                                    if "safeguard" in json.loads(r.content.decode()).get("model", "")
+                                    else json.dumps(
+                                        {
+                                            "verdict": "SAFE",
+                                            "confidence": 0.9,
+                                            "policy_id": None,
+                                            "rationale": "ok",
+                                        }
+                                    )
+                                )
+                            }
+                        }
+                    ]
                 },
             )
         )
@@ -210,12 +223,20 @@ def test_scenario_3_llama_guard_category_mapping_and_readiness() -> None:
     cfg = _settings()
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path == "/api/tags":
-            return httpx.Response(200, json={"models": [{"name": "llama3.2:3b"}, {"name": "llama-guard3:1b"}]})
+        if req.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "openai/gpt-oss-20b"},
+                        {"id": "openai/gpt-oss-safeguard-20b"},
+                    ]
+                },
+            )
         body = json.loads(req.content.decode())
-        if body.get("model") == cfg.ollama_guard_model:
-            return httpx.Response(200, json={"response": "unsafe\nS1"})
-        return httpx.Response(200, json={"response": "safe"})
+        if body.get("model") == cfg.groq_guard_model:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "unsafe\nS1"}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "safe"}}]})
 
     transport = httpx.MockTransport(handler)
     ready = check_ollama_readiness(cfg, transport=transport)
@@ -231,7 +252,7 @@ def test_scenario_3_llama_guard_category_mapping_and_readiness() -> None:
 
 def test_scenario_4_and_5_async_ai_worker_retry_stale_guard_and_inconclusive(mem_db) -> None:
     factory, bundle = mem_db
-    cfg = _settings(ollama_max_retries=0)
+    cfg = _settings(groq_max_retries=0)
     broker = InMemoryBroker()
     base = datetime(2026, 12, 4, 11, 0, 0, tzinfo=UTC)
 
@@ -325,7 +346,7 @@ def test_scenario_4_and_5_async_ai_worker_retry_stale_guard_and_inconclusive(mem
                 )
             return LLMReviewResult(
                 ai_status=AIStatus.NEEDS_REVIEW,
-                model=cfg.ollama_context_model,
+                model=cfg.groq_context_model,
                 prompt_version=cfg.ai_prompt_version,
                 payload=LLMEvaluationPayload(
                     verdict="NEEDS_REVIEW",
@@ -396,7 +417,7 @@ def test_scenario_6_call_completion_and_dashboard_masked_apis(mem_db) -> None:
         assert ai_res.status_code == 200
         assert len(ai_res.json()) >= 1
 
-        mon_res = client.get("/api/v1/monitoring/ollama", headers=rev_h)
+        mon_res = client.get("/api/v1/monitoring/ai", headers=rev_h)
         assert mon_res.status_code == 200
         assert "reachable" in mon_res.json()
         assert "context_model" in mon_res.json()

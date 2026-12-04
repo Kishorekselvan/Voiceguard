@@ -15,7 +15,7 @@ from voiceguard.config import Settings, get_settings
 from voiceguard.database.models import OutboxEvent, ProcessingFailure, TranscriptEvent
 from voiceguard.database.session import create_db_engine, create_session_factory, run_migrations
 from voiceguard.evaluation.evaluator import OutOfOrderEventError, process_transcript_event
-from voiceguard.llm.ollama_client import OllamaAuditClient
+from voiceguard.llm.groq_client import GroqAuditClient
 from voiceguard.messaging.kafka_client import (
     BrokerMessage,
     ConfluentKafkaConsumer,
@@ -184,7 +184,7 @@ def process_broker_message(
     producer: MessageProducer,
     bundle: PolicyBundle,
     settings: Settings,
-    llm_client: OllamaAuditClient | None = None,
+    llm_client: GroqAuditClient | None = None,
     now: datetime | None = None,
 ) -> str:
     """Process one Kafka message safely with durable AuditResultOutbox and exponential retry backoff."""
@@ -386,7 +386,7 @@ def drain_broker_messages(
     bundle: PolicyBundle,
     settings: Settings,
     max_messages: int = 1000,
-    llm_client: OllamaAuditClient | None = None,
+    llm_client: GroqAuditClient | None = None,
     now_fn: Callable[[], datetime] | None = None,
     publish_due_retries: bool = True,
 ) -> dict[str, int]:

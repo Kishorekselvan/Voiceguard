@@ -78,13 +78,17 @@ interface CallDetail {
   review_history: Array<Record<string, unknown>>;
 }
 
-interface OllamaStatus {
+interface AIProviderStatus {
+  provider?: string;
   reachable: boolean;
+  api_key_configured?: boolean;
+  available_models?: string[];
   installed_models: string[];
   context_model: string;
   context_model_available: boolean;
   guard_model: string;
   guard_model_available: boolean;
+  guard_model_preview?: boolean;
   error?: string;
 }
 
@@ -92,7 +96,7 @@ export default function App() {
   const [token, setToken] = useState<string>(() => sessionStorage.getItem("vg_reviewer_token") || "");
   const [apiBase, setApiBase] = useState<string>("http://127.0.0.1:8000");
   const [metrics, setMetrics] = useState<Metrics | null>(null);
-  const [ollama, setOllama] = useState<OllamaStatus | null>(null);
+  const [aiStatus, setAiStatus] = useState<AIProviderStatus | null>(null);
   const [calls, setCalls] = useState<CallSummary[]>([]);
   const [totalCalls, setTotalCalls] = useState<number>(0);
   const [pageOffset, setPageOffset] = useState<number>(0);
@@ -121,7 +125,7 @@ export default function App() {
       const [mResp, cResp, oResp] = await Promise.all([
         fetch(`${apiBase}/api/v1/metrics`, { headers: authHeaders() }),
         fetch(`${apiBase}/api/v1/calls?${qs.toString()}`, { headers: authHeaders() }),
-        fetch(`${apiBase}/api/v1/monitoring/ollama`, { headers: authHeaders() }),
+        fetch(`${apiBase}/api/v1/monitoring/ai`, { headers: authHeaders() }),
       ]);
       if (!mResp.ok || !cResp.ok) {
         setError(`API auth/request error (${mResp.status}/${cResp.status}). Verify reviewer token.`);
@@ -131,7 +135,7 @@ export default function App() {
       const cData = await cResp.json();
       setCalls(cData.items || []);
       setTotalCalls(cData.total || 0);
-      if (oResp.ok) setOllama(await oResp.json());
+      if (oResp.ok) setAiStatus(await oResp.json());
     } catch (err) {
       setError(`Failed to reach VoiceGuard API: ${String(err)}`);
     }
@@ -233,8 +237,8 @@ export default function App() {
             <p>Failed / Inconclusive AI: {metrics.ai_failed_evaluations}</p>
             <p>Avg AI Latency: {metrics.ai_avg_latency_ms} ms</p>
             <p>
-              Ollama: {ollama ? (ollama.reachable ? "Online" : "Offline") : "Unknown"} (
-              {ollama?.context_model || "llama3.2:3b"})
+              AI ({aiStatus?.provider || "groq"}): {aiStatus ? (aiStatus.reachable ? "Online" : "Offline") : "Unknown"} (
+              {aiStatus?.context_model || "openai/gpt-oss-20b"})
             </p>
           </div>
           <div className="vg-card">

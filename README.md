@@ -2,7 +2,7 @@
 
 **Autonomous Voice Agent Compliance Auditing and Safety Validation Platform**
 
-VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using a hybrid event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), **Redis** (checksum-verified policy bundle caching + rate limiting), a **YAML-versioned deterministic & state-machine rule engine**, **mandatory contextual Ollama LLM evaluation (`llama3.2:3b`)**, **independent Llama Guard safety classification (`llama-guard3:1b`)**, and a **React + Vite reviewer dashboard**.
+VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using a hybrid event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), **Redis** (checksum-verified policy bundle caching + rate limiting), a **YAML-versioned deterministic & state-machine rule engine**, **mandatory contextual Groq Cloud LLM evaluation (`openai/gpt-oss-20b`)**, **independent Groq Safeguard safety classification (`openai/gpt-oss-safeguard-20b` [Preview])**, and a **React + Vite reviewer dashboard**.
 
 > **Prototype Disclaimer**: All 7 compliance policies (`P01`–`P07`) in `policies/policies.yaml` (`bundle_version: "2026.12.04-v4"`) are illustrative prototype assumptions (`approved_by_yubi: false`) and are **not** confirmed Yubi internal policies. Raw audio ASR transcription is represented as a typed interface (`AudioSegmentMetadata`) and is not implemented in this prototype.
 
@@ -22,8 +22,8 @@ Apache Kafka KRaft (voiceguard.call-events + voiceguard.ai-review, keyed by call
 Python Audit Worker & Dedicated AI Worker (ai_worker.py)
   ├─ Immutable Policy Snapshot Registry (pinned per call_id, Redis checksum cache)
   ├─ Deterministic Engine (Luhn card, sentence/clause safe-context, P03/P07 state machines)
-  ├─ Mandatory Contextual LLM Review (AI_REQUIRED=true, ContextBuilder PII masking, Ollama)
-  └─ Independent Safety Classifier (GUARD_REQUIRED_FOR_SAFETY=true, Llama Guard 3)
+  ├─ Mandatory Contextual LLM Review (AI_REQUIRED=true, ContextBuilder PII masking, Groq openai/gpt-oss-20b)
+  └─ Independent Safety Classifier (GUARD_REQUIRED_FOR_SAFETY=true, Groq openai/gpt-oss-safeguard-20b [Preview])
   ↓  Risk Aggregation & Decision Engine (fail-closed INCONCLUSIVE on outage/truncation)
 PostgreSQL Audit Results, AIReviewTasks, Violations & Masked Evidence
   ├─ Kafka Audit Results Topic (voiceguard.audit-results)
@@ -58,8 +58,8 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 ---
 
 - **Deterministic Stack**: `docker compose up --build` (set `AI_ENABLED=false`, `AI_REQUIRED=false` for deterministic-only mode)
-- **Full AI Stack (Dockerized Ollama)**: `docker compose --profile ai up --build`
-- **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [DOCKER_OLLAMA.md](DOCKER_OLLAMA.md) | [BENCHMARKS.md](BENCHMARKS.md)
+- **Full AI Stack (Groq Cloud API)**: `docker compose up --build` (set `GROQ_API_KEY` in `.env`)
+- **Additional Guides**: [OFFLINE_EVALUATION.md](OFFLINE_EVALUATION.md) | [STT_GUIDE.md](STT_GUIDE.md) | [GROQ_SETUP.md](GROQ_SETUP.md) | [BENCHMARKS.md](BENCHMARKS.md)
 
 ### Benchmarking (Run-ID Isolated)
 ```powershell
@@ -170,4 +170,4 @@ Measured single-node prototype results (`benchmarks/reports/latest_benchmark.jso
 1. **Single-Broker Prototype**: Kafka RF=1 and single PostgreSQL instance are non-HA; dev tokens must be rotated before non-local use.
 2. **Prototype Policies**: Policies `P01`–`P07` (`2026.12.04-v3`) carry `approved_by_yubi: false`.
 3. **Text-Only Intake**: Real-time audio streaming / ASR integration (`AudioSegmentMetadata`) is future work.
-4. **Optional Ollama Inference**: No model weights are downloaded automatically (`AI_ENABLED=false` default; local Ollama stays gated to ambiguous `NEEDS_REVIEW` turns).
+4. **Groq Cloud Inference & Free-Plan Limits**: Contextual compliance (`openai/gpt-oss-20b`) and safety classification (`openai/gpt-oss-safeguard-20b` [Preview]) require `GROQ_API_KEY` when `AI_ENABLED=true`; bounded concurrency and `Retry-After` backoff protect against free-plan RPM/TPM limits.

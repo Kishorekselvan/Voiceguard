@@ -27,10 +27,11 @@ def _run_case(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=ai_enabled,
         ai_required=ai_enabled,
-        ollama_guard_enabled=False,
+        groq_api_key="gsk_test_dummy_key",
+        groq_guard_enabled=False,
         guard_required_for_safety=False,
-        ollama_max_retries=0,
-        ollama_timeout_seconds=1.0,
+        groq_max_retries=0,
+        groq_timeout_seconds=1.0,
     )
     ev = TranscriptEventIn(
         event_id=event_id,
@@ -58,9 +59,15 @@ def test_fix03_llm_cannot_confirm_or_invent_evidence_or_use_unknown_policy(
         lambda _r: httpx.Response(
             200,
             json={
-                "response": json.dumps(
-                    {"verdict": "SAFE", "confidence": 0.99, "policy_id": None, "rationale": "ok"}
-                )
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"verdict": "SAFE", "confidence": 0.99, "policy_id": None, "rationale": "ok"}
+                            )
+                        }
+                    }
+                ]
             },
         )
     )
@@ -73,15 +80,21 @@ def test_fix03_llm_cannot_confirm_or_invent_evidence_or_use_unknown_policy(
         lambda _r: httpx.Response(
             200,
             json={
-                "response": json.dumps(
+                "choices": [
                     {
-                        "verdict": "VIOLATION",
-                        "confidence": 0.95,
-                        "policy_id": "P04",
-                        "evidence_quote": "definitely get approved",
-                        "rationale": "Promise of approval",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "VIOLATION",
+                                    "confidence": 0.95,
+                                    "policy_id": "P04",
+                                    "evidence_quote": "definitely get approved",
+                                    "rationale": "Promise of approval",
+                                }
+                            )
+                        }
                     }
-                )
+                ]
             },
         )
     )

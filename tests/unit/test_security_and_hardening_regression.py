@@ -281,18 +281,25 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=True,
-        ollama_guard_enabled=False,
+        groq_api_key="gsk_test_dummy_key",
+        groq_guard_enabled=False,
         guard_required_for_safety=False,
-        ollama_max_retries=0,
+        groq_max_retries=0,
         ai_max_input_chars=120,
     )
     safe_t = httpx.MockTransport(
         lambda _r: httpx.Response(
             200,
             json={
-                "response": json.dumps(
-                    {"verdict": "SAFE", "confidence": 0.99, "policy_id": None, "rationale": "ok"}
-                )
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"verdict": "SAFE", "confidence": 0.99, "policy_id": None, "rationale": "ok"}
+                            )
+                        }
+                    }
+                ]
             },
         )
     )
@@ -354,21 +361,30 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
         assert run_t.ai_context_truncated is True
         assert run_t.final_status == AuditStatus.INCONCLUSIVE.value
 
-    # Llama Guard UNSAFE / TIMEOUT / FAILED
+    # Safeguard UNSAFE / TIMEOUT / FAILED
     guard_cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=True,
-        ollama_guard_enabled=True,
-        ollama_max_retries=0,
+        groq_api_key="gsk_test_dummy_key",
+        groq_guard_enabled=True,
+        groq_max_retries=0,
     )
     det_clean = evaluate_event_deterministically(_turn(1, Speaker.AGENT, "Hello."), [], policy_bundle)
     unsafe_guard_t = httpx.MockTransport(
         lambda req: httpx.Response(
             200,
             json={
-                "response": "unsafe\nS1"
-                if "llama-guard" in req.content.decode()
-                else json.dumps({"verdict": "SAFE", "confidence": 0.9, "policy_id": None, "rationale": "ok"})
+                "choices": [
+                    {
+                        "message": {
+                            "content": "unsafe\nS1"
+                            if "safeguard" in req.content.decode()
+                            else json.dumps(
+                                {"verdict": "SAFE", "confidence": 0.9, "policy_id": None, "rationale": "ok"}
+                            )
+                        }
+                    }
+                ]
             },
         )
     )
@@ -380,13 +396,19 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     fail_guard_t = httpx.MockTransport(
         lambda req: (
             (_ for _ in ()).throw(httpx.ReadTimeout("t"))
-            if "llama-guard" in req.content.decode()
+            if "safeguard" in req.content.decode()
             else httpx.Response(
                 200,
                 json={
-                    "response": json.dumps(
-                        {"verdict": "SAFE", "confidence": 0.9, "policy_id": None, "rationale": "ok"}
-                    )
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"verdict": "SAFE", "confidence": 0.9, "policy_id": None, "rationale": "ok"}
+                                )
+                            }
+                        }
+                    ]
                 },
             )
         )

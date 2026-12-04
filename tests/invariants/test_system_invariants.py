@@ -189,19 +189,31 @@ def test_invariant_6_and_7_llm_cannot_override_critical_or_fail_to_compliant(
     det_crit = evaluate_event_deterministically(crit_turn, [], policy_bundle)
     assert det_crit.status == AuditStatus.NON_COMPLIANT
 
-    safe_cfg = Settings(database_url="sqlite+pysqlite:///:memory:", ai_enabled=True)
+    safe_cfg = Settings(
+        database_url="sqlite+pysqlite:///:memory:",
+        ai_enabled=True,
+        groq_api_key="gsk_test_dummy_key",
+        groq_guard_enabled=False,
+        groq_max_retries=0,
+    )
     safe_transport = httpx.MockTransport(
         lambda _req: httpx.Response(
             200,
             json={
-                "response": json.dumps(
+                "choices": [
                     {
-                        "verdict": "SAFE",
-                        "confidence": 0.99,
-                        "policy_id": None,
-                        "rationale": "Mistakenly safe",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "SAFE",
+                                    "confidence": 0.99,
+                                    "policy_id": None,
+                                    "rationale": "Mistakenly safe",
+                                }
+                            )
+                        }
                     }
-                )
+                ]
             },
         )
     )
