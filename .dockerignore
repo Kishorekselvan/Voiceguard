@@ -1,0 +1,14 @@
+.git/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+datasets/raw/
+datasets/processed/
+data/raw/
+data/external/
+artifacts/
+frontend/node_modules/
+frontend/dist/
+*.zip
