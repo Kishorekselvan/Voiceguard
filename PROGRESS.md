@@ -28,5 +28,24 @@
    - Fixed Windows dual-stack `localhost` (`::1` -> `127.0.0.1`) IPv6 fallback stalls in host scripts and Kafka external advertised listener.
    - Added `validate_demo_results()` in `scripts/run_demo.py`, real PostgreSQL+Kafka integration tests (`tests/integration/test_postgres_kafka_invariants.py`), and separated audited vs. DLQ/failure metrics + sanitized reports (`scripts/run_benchmark.py`).
 4. **Verification & Documentation**:
-   - Verified `ruff check`, all unit/invariant tests, `AI_ENABLED=false` suite, real PostgreSQL+Kafka integration suite, assertion-validated Docker demo, and 3-stage Locust benchmark.
-   - Updated `README.md`, `SUBMISSION.md`, `policies/POLICY_CATALOG.md`, `AI_ASSISTANCE_AUDIT_LOG.md`, and created `REMEDIATION_REPORT.md`.
+   - Verified `ruff check`, all 49 unit/invariant tests (`AI_ENABLED=false`), 4 real PostgreSQL+Kafka integration tests, assertion-validated Docker demo, and 3-stage Locust benchmark.
+   - Updated `README.md`, `SUBMISSION.md`, `policies/POLICY_CATALOG.md`, `AI_ASSISTANCE_AUDIT_LOG.md`.
+
+## Security Hardening & Production-Readiness Remediation (`fix/voiceguard-correctness` v2)
+1. **Trust Boundaries & Auth (`Section 3, 15, 20`)**:
+   - Separated untrusted transcript metadata from authenticated workflow events (`POST /api/v1/calls/{call_id}/workflow-events` protected by `API_WORKFLOW_TOKEN` / `API_REVIEWER_TOKEN`).
+   - Enforced `MAX_METADATA_BYTES=4096`, `MAX_METADATA_DEPTH=4`, `MAX_METADATA_COLLECTION_LEN=25`, and rejection of verification/escalation keys in `metadata`.
+   - Added `AgentMismatchError` (`AGENT_TRANSFER` required on `agent_id` change) and reviewer resolution endpoint (`POST /api/v1/calls/{call_id}/reviews/resolve`).
+2. **State Machines & Detection (`Section 4, 19`)**:
+   - Upgraded `policies/policies.yaml` to `2026.12.04-v3` (`P01`/`P03`/`P07` v1.2.0); added phone/fax/mobile/telephone exclusions and `_extract_local_clause_and_prefix` in `engine.py`.
+   - Upgraded `VerificationContext` (expiry, `permitted_actions`, `audit_generation`, invalid transition rejection) and `EscalationState` (trusted workflow events only).
+   - Fixed `valid_finding_in_current` for multi-chunk streaming sentence detection.
+3. **LLM Trust, Concurrency & Outbox (`Section 5–14`)**:
+   - Split `evaluate_event` into lock-free Phase 1/2/3 with `audit_generation` optimistic guard; added `extract_contextual_window` (`ai_context_truncated`), verbatim `evidence_quote` check, and Llama Guard integration.
+   - Standardized `AuditStatus.NON_COMPLIANT` and `ViolationStatus` (`INCONCLUSIVE`, `RESOLVED_COMPLIANT`, `RESOLVED_NON_COMPLIANT`).
+   - Added `lease_token` to `outbox_events`, `AuditResultOutbox` atomic publishing, and jittered exponential backoff in `worker.py`.
+4. **Ops, Migrations, Datasets & Benchmarks (`Section 16–18, 21–24`)**:
+   - Added recursive PII/secret log redaction, `InMemoryRateLimiter` + production fail-closed checks, `/ready` Kafka `AdminClient.list_topics` + Redis probes, `validate_runtime_config()`, `StaticPool` `:memory:` SQLite initialization, and non-root `Dockerfile` + `docker-compose.prod.yml`.
+   - Added Alembic `0003_security_hardening` (`JSONB` alignment, `workflow_events`, `audit_result_outbox`, `policy_bundles`).
+   - Fixed dataset UTC normalization, separated `unmapped_labels`, added `evaluate_adapter_ground_truth`, and enforced benchmark threshold validation (`scripts/run_benchmark.py`).
+   - Authored `REMEDIATION_REPORT.md`, `TEST_RESULTS.md`, `SECURITY_REVIEW.md`, and `MERGE_READINESS.md`.

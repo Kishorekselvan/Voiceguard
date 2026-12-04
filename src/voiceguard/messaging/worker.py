@@ -1,8 +1,9 @@
-"""Kafka audit worker consuming call events with idempotency, ordering, retries, and resilient DLQ."""
+"""Kafka audit worker consuming call events with exponential backoff, jitter, durable outbox, and DLQ."""
 
+import random
 import signal
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -22,6 +23,7 @@ from voiceguard.messaging.kafka_client import (
     MessageProducer,
     ensure_topics_exist,
 )
+from voiceguard.messaging.outbox_publisher import publish_pending_audit_result_outbox_batch
 from voiceguard.observability.logging import configure_logging, get_logger
 from voiceguard.policies.registry import PolicyBundle, load_policy_bundle, sync_policies_to_db
 
@@ -33,6 +35,15 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(val)
     except (TypeError, ValueError):
         return default
+
+
+def compute_retry_backoff_seconds(attempt: int, settings: Settings, jitter_ratio: float | None = None) -> float:
+    """Compute bounded exponential retry backoff with jitter to prevent retry storms."""
+    base_ms = max(0, settings.kafka_retry_backoff_ms)
+    max_ms = max(base_ms, getattr(settings, "kafka_retry_max_backoff_ms", 15000))
+    raw_ms = min(max_ms, base_ms * (2 ** max(0, attempt - 1)))
+    ratio = random.uniform(0.0, 0.25) if jitter_ratio is None else max(0.0, jitter_ratio)
+    return round((raw_ms * (1.0 + ratio)) / 1000.0, 4)
 
 
 def _send_to_dlq(
@@ -127,7 +138,7 @@ def process_broker_message(
     settings: Settings,
     llm_client: OllamaAuditClient | None = None,
 ) -> str:
-    """Process one Kafka message safely without letting poison payloads crash the worker."""
+    """Process one Kafka message safely with durable AuditResultOutbox and exponential retry backoff."""
     if message.decode_error or not isinstance(message.value, dict):
         raw_preview = (
             message.raw_bytes.decode("utf-8", errors="replace")[:500] if message.raw_bytes is not None else ""
@@ -168,7 +179,7 @@ def process_broker_message(
         if payload.get("force_error"):
             raise RuntimeError(str(payload["force_error"]))
 
-        audit_run = process_transcript_event(
+        process_transcript_event(
             session=session,
             event_id=event_id,
             bundle=bundle,
@@ -176,28 +187,12 @@ def process_broker_message(
             llm_client=llm_client,
         )
 
+        # Best-effort immediate flush of AuditResultOutbox; if Kafka fails, outbox retains PENDING/RETRY_PENDING
         try:
-            producer.publish(
-                topic=settings.kafka_topic_audit_results,
-                key=call_id,
-                value={
-                    "audit_run_id": audit_run.audit_run_id,
-                    "call_id": audit_run.call_id,
-                    "event_id": audit_run.event_id,
-                    "policy_bundle_version": audit_run.policy_bundle_version,
-                    "deterministic_status": audit_run.deterministic_status,
-                    "ai_status": audit_run.ai_status,
-                    "final_status": audit_run.final_status,
-                    "completed_at": (
-                        audit_run.completed_at.isoformat()
-                        if audit_run.completed_at
-                        else datetime.now(UTC).isoformat()
-                    ),
-                },
-            )
+            publish_pending_audit_result_outbox_batch(session, producer, settings)
         except Exception as pub_exc:  # noqa: BLE001
             logger.warning(
-                "Failed to emit audit result notification; DB audit remains durable",
+                "Deferred audit-result notification to durable outbox after broker error",
                 extra={"extra_data": {"event_id": event_id, "error": str(pub_exc)}},
             )
 
@@ -230,10 +225,6 @@ def process_broker_message(
                     value={**payload, "retry_attempt": next_attempt, "last_error": str(exc)},
                 )
             except Exception as retry_pub_exc:  # noqa: BLE001
-                logger.error(
-                    "Failed to publish out-of-order retry message",
-                    extra={"extra_data": {"event_id": event_id, "error": str(retry_pub_exc)}},
-                )
                 return _send_to_dlq(
                     session,
                     producer,
@@ -259,6 +250,12 @@ def process_broker_message(
         session.rollback()
         next_attempt = retry_attempt + 1
         if next_attempt <= settings.kafka_max_retries:
+            backoff_s = compute_retry_backoff_seconds(next_attempt, settings)
+            next_retry_at = datetime.now(UTC) + timedelta(seconds=backoff_s)
+            if message.topic == settings.kafka_topic_retry and backoff_s > 0:
+                # Cap blocking sleep inside loop so unrelated messages are not starved long
+                time.sleep(min(backoff_s, 0.5))
+
             session.add(
                 ProcessingFailure(
                     event_id=event_id,
@@ -268,7 +265,7 @@ def process_broker_message(
                     error_message=str(exc),
                     retry_count=next_attempt,
                     is_dead_letter=False,
-                    payload=payload,
+                    payload={**payload, "backoff_seconds": backoff_s, "next_retry_at": next_retry_at.isoformat()},
                 )
             )
             session.commit()
@@ -276,7 +273,13 @@ def process_broker_message(
                 producer.publish(
                     topic=settings.kafka_topic_retry,
                     key=call_id,
-                    value={**payload, "retry_attempt": next_attempt, "last_error": str(exc)},
+                    value={
+                        **payload,
+                        "retry_attempt": next_attempt,
+                        "backoff_seconds": backoff_s,
+                        "next_retry_at": next_retry_at.isoformat(),
+                        "last_error": str(exc),
+                    },
                 )
             except Exception as retry_pub_exc:  # noqa: BLE001
                 return _send_to_dlq(
@@ -291,12 +294,13 @@ def process_broker_message(
                     str(retry_pub_exc),
                 )
             logger.warning(
-                "Worker routed failed message to retry topic",
+                "Worker routed failed message to retry topic with exponential backoff",
                 extra={
                     "extra_data": {
                         "event_id": event_id,
                         "call_id": call_id,
                         "retry_attempt": next_attempt,
+                        "backoff_seconds": backoff_s,
                         "error": str(exc),
                     }
                 },
@@ -381,7 +385,6 @@ def run_worker_loop(
                         bundle=bundle,
                         settings=settings,
                     )
-                # Commit Kafka offset strictly AFTER durable DB persistence or retry/DLQ handoff
                 consumer.commit_message(msg)
             except SQLAlchemyError as db_exc:
                 logger.error(

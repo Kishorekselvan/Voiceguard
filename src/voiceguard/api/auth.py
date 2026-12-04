@@ -79,8 +79,51 @@ def require_reviewer_auth(request: Request) -> str:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Reviewer privileges required to access sensitive audit evidence.",
         )
+    if _matches_token(token, settings.api_workflow_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reviewer privileges required to access sensitive audit evidence.",
+        )
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid reviewer API credentials.",
+    )
+
+
+def require_workflow_auth(request: Request) -> str:
+    """Require authenticated workflow-engine or reviewer credentials for trusted state transitions."""
+    settings = request.app.state.settings
+    if not settings.auth_enabled:
+        return "auth_disabled"
+
+    if not settings.api_workflow_token and not settings.api_reviewer_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is enabled but workflow/reviewer API tokens are not configured.",
+        )
+
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing workflow API credentials (use Authorization: Bearer or X-API-Key).",
+        )
+
+    if _matches_token(token, settings.api_workflow_token):
+        return "workflow"
+    if _matches_token(token, settings.api_reviewer_token):
+        return "reviewer"
+    if _matches_token(token, settings.api_ingest_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Workflow or reviewer credentials required; "
+                "transcript ingest callers cannot assert trusted workflow states."
+            ),
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid workflow API credentials.",
     )

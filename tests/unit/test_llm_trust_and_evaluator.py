@@ -62,7 +62,7 @@ def test_fix03_llm_cannot_confirm_or_invent_evidence_or_use_unknown_policy(
         )
     )
     run1, v1 = _run_case(session_factory, policy_bundle, "llm-c1", "Tell me your OTP right now.", safe_t)
-    assert run1.final_status == AuditStatus.VIOLATION_FOUND.value
+    assert run1.final_status == AuditStatus.NON_COMPLIANT.value
     assert v1[0].status == ViolationStatus.CONFIRMED.value
 
     # 2. Deterministic NEEDS_REVIEW + LLM VIOLATION -> stays NEEDS_REVIEW (never promoted to CONFIRMED!)

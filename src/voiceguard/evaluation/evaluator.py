@@ -1,4 +1,4 @@
-"""Risk aggregation, policy-snapshot enforcement, LLM evidence verification, and durable audit persistence."""
+"""Risk aggregation, lock-free LLM execution, optimistic concurrency, and durable audit outbox."""
 
 import time
 from datetime import UTC, datetime
@@ -9,15 +9,18 @@ from sqlalchemy.orm import Session
 
 from voiceguard.config import Settings
 from voiceguard.database.models import (
+    AuditResultOutbox,
     AuditRun,
     Call,
     ProcessingFailure,
     TranscriptEvent,
     Violation,
+    WorkflowEvent,
 )
 from voiceguard.detection.engine import (
     DeterministicEvaluationResult,
     TranscriptTurn,
+    TrustedWorkflowEvent,
     evaluate_event_deterministically,
 )
 from voiceguard.llm.ollama_client import LLMReviewResult, OllamaAuditClient
@@ -35,12 +38,13 @@ from voiceguard.schemas.events import (
     Speaker,
     ViolationSeverity,
     ViolationStatus,
+    WorkflowEventType,
 )
 
 logger = get_logger(__name__)
 
 _CALL_STATUS_PRECEDENCE = {
-    AuditStatus.VIOLATION_FOUND.value: 5,
+    AuditStatus.NON_COMPLIANT.value: 5,
     AuditStatus.INCONCLUSIVE.value: 4,
     AuditStatus.NEEDS_REVIEW.value: 3,
     AuditStatus.COMPLIANT.value: 2,
@@ -55,19 +59,30 @@ class OutOfOrderEventError(Exception):
 def validate_llm_result(
     llm_result: LLMReviewResult | None,
     transcript_text: str,
-    active_policy_ids: set[str],
+    evaluated_policy_ids: set[str],
 ) -> tuple[LLMReviewResult | None, tuple[int, int, str] | None]:
-    """Verify LLM policy ID and evidence quotation against active policy snapshot and transcript.
-
-    Returns (possibly downgraded LLMReviewResult, validated_span_or_None).
-    """
+    """Verify LLM policy ID, evidence quote, and non-truncated context against source event."""
     if llm_result is None or llm_result.payload is None:
         return llm_result, None
 
     payload = llm_result.payload
-    if payload.policy_id is not None and payload.policy_id not in active_policy_ids:
+    if llm_result.context_truncated and llm_result.ai_status in (AIStatus.SAFE, AIStatus.INCONCLUSIVE):
+        return (
+            LLMReviewResult(
+                ai_status=AIStatus.INCONCLUSIVE,
+                model=llm_result.model,
+                prompt_version=llm_result.prompt_version,
+                raw_response=llm_result.raw_response,
+                guard_status=llm_result.guard_status,
+                context_truncated=True,
+                error="Truncated transcript context cannot clear findings",
+            ),
+            None,
+        )
+
+    if payload.policy_id is not None and payload.policy_id not in evaluated_policy_ids:
         logger.warning(
-            "Rejected LLM output referencing unknown policy_id",
+            "Rejected LLM output referencing policy outside evaluated scope",
             extra={"extra_data": {"policy_id": payload.policy_id}},
         )
         return (
@@ -76,36 +91,55 @@ def validate_llm_result(
                 model=llm_result.model,
                 prompt_version=llm_result.prompt_version,
                 raw_response=llm_result.raw_response,
-                error=f"Unknown policy_id '{payload.policy_id}' not in active snapshot",
+                guard_status=llm_result.guard_status,
+                context_truncated=llm_result.context_truncated,
+                error=f"Policy '{payload.policy_id}' is not in evaluated policy set",
             ),
             None,
         )
 
-    if llm_result.ai_status == AIStatus.VIOLATION_SUSPECTED and not payload.policy_id:
-        logger.warning("Rejected LLM VIOLATION verdict missing policy_id")
-        return (
-            LLMReviewResult(
-                ai_status=AIStatus.INCONCLUSIVE,
-                model=llm_result.model,
-                prompt_version=llm_result.prompt_version,
-                raw_response=llm_result.raw_response,
-                error="Missing policy_id for LLM violation suspicion",
-            ),
-            None,
-        )
-
-    validated_span: tuple[int, int, str] | None = None
-    if payload.evidence_quote:
-        idx = transcript_text.find(payload.evidence_quote)
-        if idx == -1:
-            logger.warning("Rejected LLM output containing fabricated evidence quote")
+    if llm_result.ai_status == AIStatus.VIOLATION_SUSPECTED:
+        if not payload.policy_id:
             return (
                 LLMReviewResult(
                     ai_status=AIStatus.INCONCLUSIVE,
                     model=llm_result.model,
                     prompt_version=llm_result.prompt_version,
                     raw_response=llm_result.raw_response,
-                    error="Fabricated evidence_quote not found in source transcript",
+                    guard_status=llm_result.guard_status,
+                    context_truncated=llm_result.context_truncated,
+                    error="Missing policy_id for LLM violation suspicion",
+                ),
+                None,
+            )
+        if not payload.evidence_quote or not payload.evidence_quote.strip():
+            return (
+                LLMReviewResult(
+                    ai_status=AIStatus.INCONCLUSIVE,
+                    model=llm_result.model,
+                    prompt_version=llm_result.prompt_version,
+                    raw_response=llm_result.raw_response,
+                    guard_status=llm_result.guard_status,
+                    context_truncated=llm_result.context_truncated,
+                    error="Missing required evidence_quote for LLM violation finding",
+                ),
+                None,
+            )
+
+    validated_span: tuple[int, int, str] | None = None
+    if payload.evidence_quote:
+        idx = transcript_text.find(payload.evidence_quote)
+        if idx == -1:
+            logger.warning("Rejected LLM output containing fabricated or cross-event evidence quote")
+            return (
+                LLMReviewResult(
+                    ai_status=AIStatus.INCONCLUSIVE,
+                    model=llm_result.model,
+                    prompt_version=llm_result.prompt_version,
+                    raw_response=llm_result.raw_response,
+                    guard_status=llm_result.guard_status,
+                    context_truncated=llm_result.context_truncated,
+                    error="Evidence quote not found verbatim in source event",
                 ),
                 None,
             )
@@ -117,42 +151,107 @@ def validate_llm_result(
 def aggregate_decision(
     det: DeterministicEvaluationResult,
     llm_result: LLMReviewResult | None,
+    guard_enabled: bool = False,
 ) -> tuple[AuditStatus, AIStatus]:
-    """Combine deterministic and optional LLM results without allowing LLM to confirm violations."""
-    if det.status == AuditStatus.VIOLATION_FOUND:
-        ai_stat = llm_result.ai_status if llm_result else AIStatus.SKIPPED
-        return AuditStatus.VIOLATION_FOUND, ai_stat
+    """Authoritative deterministic aggregation: LLM/Guard never override or clear deterministic findings."""
+    ai_stat = llm_result.ai_status if llm_result else AIStatus.SKIPPED
+    guard_stat = llm_result.guard_status if llm_result else None
 
+    # 1. Confirmed deterministic violations are always NON_COMPLIANT regardless of LLM/Guard
+    if det.status == AuditStatus.NON_COMPLIANT:
+        return AuditStatus.NON_COMPLIANT, ai_stat
+
+    # 2. Ambiguous deterministic NEEDS_REVIEW can NEVER be cleared to COMPLIANT by LLM SAFE!
     if det.status == AuditStatus.NEEDS_REVIEW:
-        if llm_result is None or llm_result.ai_status == AIStatus.DISABLED:
+        if llm_result is None or ai_stat == AIStatus.DISABLED:
             return AuditStatus.NEEDS_REVIEW, AIStatus.DISABLED
-        if llm_result.ai_status in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
-            return AuditStatus.INCONCLUSIVE, llm_result.ai_status
-        if llm_result.ai_status == AIStatus.VIOLATION_SUSPECTED:
-            # LLM suspicions remain NEEDS_REVIEW until human or independent confirmation!
-            return AuditStatus.NEEDS_REVIEW, llm_result.ai_status
-        if llm_result.ai_status == AIStatus.SAFE:
-            if llm_result.payload and llm_result.payload.confidence >= 0.75:
-                return AuditStatus.COMPLIANT, AIStatus.SAFE
-            return AuditStatus.NEEDS_REVIEW, AIStatus.SAFE
-        return AuditStatus.NEEDS_REVIEW, llm_result.ai_status
+        if ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
+            return AuditStatus.INCONCLUSIVE, ai_stat
+        if guard_enabled and guard_stat in ("FAILED", "TIMEOUT", "INCONCLUSIVE"):
+            return AuditStatus.INCONCLUSIVE, ai_stat
+        return AuditStatus.NEEDS_REVIEW, ai_stat
 
-    # Deterministic COMPLIANT
-    if llm_result and llm_result.ai_status == AIStatus.VIOLATION_SUSPECTED:
-        return AuditStatus.NEEDS_REVIEW, llm_result.ai_status
-    if llm_result and llm_result.ai_status in (
-        AIStatus.FAILED,
-        AIStatus.TIMEOUT,
-        AIStatus.INCONCLUSIVE,
-    ):
-        return AuditStatus.INCONCLUSIVE, llm_result.ai_status
-    return AuditStatus.COMPLIANT, (llm_result.ai_status if llm_result else AIStatus.SKIPPED)
+    # 3. Deterministic COMPLIANT
+    if guard_enabled:
+        if guard_stat == "UNSAFE":
+            return AuditStatus.NEEDS_REVIEW, ai_stat
+        if guard_stat in ("FAILED", "TIMEOUT", "INCONCLUSIVE"):
+            return AuditStatus.INCONCLUSIVE, ai_stat
+
+    if llm_result and ai_stat in (AIStatus.VIOLATION_SUSPECTED, AIStatus.NEEDS_REVIEW):
+        return AuditStatus.NEEDS_REVIEW, ai_stat
+    if llm_result and ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
+        return AuditStatus.INCONCLUSIVE, ai_stat
+    return AuditStatus.COMPLIANT, ai_stat
 
 
 def _compute_call_status(statuses: list[str]) -> str:
     if not statuses:
         return AuditStatus.PENDING.value
     return max(statuses, key=lambda s: _CALL_STATUS_PRECEDENCE.get(s, 0))
+
+
+def _load_trusted_workflow_events(session: Session, call_id: str) -> list[TrustedWorkflowEvent]:
+    rows = (
+        session.execute(
+            select(WorkflowEvent)
+            .where(WorkflowEvent.call_id == call_id)
+            .order_by(WorkflowEvent.occurred_at.asc(), WorkflowEvent.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        TrustedWorkflowEvent(
+            external_event_id=r.external_event_id,
+            call_id=r.call_id,
+            event_type=WorkflowEventType(r.event_type),
+            actor_role=r.actor_role,
+            actor_id=r.actor_id,
+            provenance=r.provenance,
+            occurred_at=r.occurred_at,
+            verification_session_id=r.verification_session_id,
+            verification_generation=r.verification_generation,
+            permitted_actions=tuple(r.permitted_actions or ["account_disclosure"]),
+            expires_at=r.expires_at,
+            target_agent_id=(r.payload or {}).get("target_agent_id"),
+        )
+        for r in rows
+    ]
+
+
+def _enqueue_audit_result_outbox(session: Session, audit_run: AuditRun, settings: Settings) -> None:
+    """Persist durable AuditResultOutbox record in the same DB transaction as AuditRun."""
+    idem_key = f"{audit_run.audit_run_id}:{audit_run.policy_bundle_version}"
+    existing = session.execute(
+        select(AuditResultOutbox).where(AuditResultOutbox.idempotency_key == idem_key)
+    ).scalar_one_or_none()
+    if existing is not None:
+        return
+    session.add(
+        AuditResultOutbox(
+            idempotency_key=idem_key,
+            audit_run_id=audit_run.audit_run_id,
+            call_id=audit_run.call_id,
+            event_id=audit_run.event_id,
+            topic=settings.kafka_topic_audit_results,
+            partition_key=audit_run.call_id,
+            payload={
+                "audit_run_id": audit_run.audit_run_id,
+                "call_id": audit_run.call_id,
+                "event_id": audit_run.event_id,
+                "policy_bundle_version": audit_run.policy_bundle_version,
+                "deterministic_status": audit_run.deterministic_status,
+                "ai_status": audit_run.ai_status,
+                "ai_guard_status": audit_run.ai_guard_status,
+                "final_status": audit_run.final_status,
+                "completed_at": (
+                    audit_run.completed_at.isoformat() if audit_run.completed_at else datetime.now(UTC).isoformat()
+                ),
+            },
+            status="PENDING",
+        )
+    )
 
 
 def process_transcript_event(
@@ -162,10 +261,11 @@ def process_transcript_event(
     settings: Settings,
     llm_client: OllamaAuditClient | None = None,
 ) -> AuditRun:
-    """Audit a single transcript event idempotently with per-call locking and sequence ordering."""
+    """Audit a single transcript event with short lock-free LLM execution and durable outbox."""
     started_perf = time.perf_counter()
     started_at = datetime.now(UTC)
 
+    # ── PHASE 1: Short transaction to claim/snapshot state and run deterministic engine ──
     db_event = session.execute(
         select(TranscriptEvent).where(TranscriptEvent.event_id == event_id)
     ).scalar_one_or_none()
@@ -179,10 +279,8 @@ def process_transcript_event(
 
     if call.active_policy_version is None:
         call.active_policy_version = bundle.bundle_version
-
     pinned_version = call.active_policy_version
 
-    # Idempotency check before loading snapshot
     existing_run = session.execute(
         select(AuditRun).where(
             AuditRun.event_id == db_event.event_id,
@@ -216,6 +314,7 @@ def process_transcript_event(
             event_id=db_event.event_id,
             policy_bundle_version=pinned_version,
             policy_versions_snapshot={},
+            audit_generation=call.audit_generation + 1,
             deterministic_status=AuditStatus.INCONCLUSIVE.value,
             ai_status=AIStatus.SKIPPED.value,
             final_status=AuditStatus.INCONCLUSIVE.value,
@@ -224,6 +323,7 @@ def process_transcript_event(
             completed_at=completed_at,
         )
         session.add(inconclusive_run)
+        session.flush()
         session.add(
             ProcessingFailure(
                 event_id=db_event.event_id,
@@ -240,12 +340,13 @@ def process_transcript_event(
         db_event.processed_at = completed_at
         if db_event.sequence_number > call.last_processed_sequence:
             call.last_processed_sequence = db_event.sequence_number
-        session.flush()
+        call.audit_generation += 1
         all_run_statuses = list(
             session.execute(select(AuditRun.final_status).where(AuditRun.call_id == call.call_id)).scalars()
         )
         call.status = _compute_call_status(all_run_statuses)
         call.updated_at = completed_at
+        _enqueue_audit_result_outbox(session, inconclusive_run, settings)
         session.commit()
         return inconclusive_run
 
@@ -282,21 +383,34 @@ def process_transcript_event(
         timestamp=db_event.event_timestamp,
         metadata=db_event.metadata_json or {},
     )
+    workflow_events = _load_trusted_workflow_events(session, db_event.call_id)
+    det_result = evaluate_event_deterministically(
+        current_turn, history, effective_bundle, workflow_events=workflow_events
+    )
+    claimed_generation = call.audit_generation
+    # Commit pinned policy version and RELEASE Call row lock before any external LLM HTTP I/O!
+    session.commit()
 
-    det_result = evaluate_event_deterministically(current_turn, history, effective_bundle)
-
+    # ── PHASE 2: External LLM / Llama Guard inference OUTSIDE any database transaction/lock ──
     llm_result: LLMReviewResult | None = None
     validated_llm_span: tuple[int, int, str] | None = None
     if det_result.needs_ai_review and settings.ai_enabled:
         client = llm_client or OllamaAuditClient(settings)
         flagged_ids = sorted({f.policy_id for f in det_result.findings})
+        flagged_spans = [(f.start_offset, f.end_offset) for f in det_result.findings]
+        evidence_snippets = [f.evidence_text for f in det_result.findings]
         raw_llm = client.evaluate_ambiguous_turn(
             speaker=current_turn.speaker.value,
             text=current_turn.text,
             flagged_policies=flagged_ids,
+            event_id=current_turn.event_id,
+            flagged_spans=flagged_spans,
+            evidence_snippets=evidence_snippets,
         )
         llm_result, validated_llm_span = validate_llm_result(
-            raw_llm, current_turn.text, set(det_result.policy_versions.keys())
+            raw_llm,
+            current_turn.text,
+            set(flagged_ids) if flagged_ids else set(det_result.policy_versions.keys()),
         )
     elif not settings.ai_enabled:
         llm_result = LLMReviewResult(
@@ -311,19 +425,61 @@ def process_transcript_event(
             prompt_version=settings.ai_prompt_version,
         )
 
-    final_status, ai_status = aggregate_decision(det_result, llm_result)
+    final_status, ai_status = aggregate_decision(
+        det_result, llm_result, guard_enabled=settings.ollama_guard_enabled
+    )
+
+    # ── PHASE 3: Short transaction with optimistic generation guard + atomic AuditResultOutbox ──
+    call_stmt_final = select(Call).where(Call.call_id == db_event.call_id)
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        call_stmt_final = call_stmt_final.with_for_update()
+    call_final = session.execute(call_stmt_final).scalar_one()
+
+    existing_after = session.execute(
+        select(AuditRun).where(
+            AuditRun.event_id == db_event.event_id,
+            AuditRun.policy_bundle_version == effective_bundle.bundle_version,
+        )
+    ).scalar_one_or_none()
+    if existing_after is not None:
+        return existing_after
+
+    # Optimistic concurrency protection: stale worker cannot overwrite newer generation
+    if call_final.audit_generation != claimed_generation:
+        logger.warning(
+            "Stale audit generation detected; checking latest audit state",
+            extra={
+                "extra_data": {
+                    "call_id": call_final.call_id,
+                    "event_id": db_event.event_id,
+                    "claimed_generation": claimed_generation,
+                    "current_generation": call_final.audit_generation,
+                }
+            },
+        )
+        if call_final.last_processed_sequence >= db_event.sequence_number:
+            # Another worker superseded or completed this sequence; never overwrite
+            raise OutOfOrderEventError(
+                f"Stale audit generation {claimed_generation} != {call_final.audit_generation} "
+                f"for {db_event.event_id}"
+            )
+
     completed_at = datetime.now(UTC)
     latency_ms = round((time.perf_counter() - started_perf) * 1000.0, 3)
+    new_generation = call_final.audit_generation + 1
 
     audit_run = AuditRun(
         call_id=db_event.call_id,
         event_id=db_event.event_id,
         policy_bundle_version=effective_bundle.bundle_version,
         policy_versions_snapshot=det_result.policy_versions,
+        audit_generation=new_generation,
         deterministic_status=det_result.status.value,
         ai_status=ai_status.value,
         ai_model=llm_result.model if llm_result else None,
         ai_prompt_version=llm_result.prompt_version if llm_result else None,
+        ai_guard_status=llm_result.guard_status if llm_result else None,
+        ai_context_truncated=llm_result.context_truncated if llm_result else False,
         ai_raw_response=llm_result.raw_response if llm_result else None,
         final_status=final_status.value,
         latency_ms=latency_ms,
@@ -333,8 +489,11 @@ def process_transcript_event(
     session.add(audit_run)
     session.flush()
 
-    # Deterministic findings keep their deterministic status (LLM NEVER upgrades NEEDS_REVIEW -> CONFIRMED)
     for finding in det_result.findings:
+        # Ensure Violation status stays aligned when final_status is INCONCLUSIVE on ambiguous items
+        v_status = finding.status
+        if final_status == AuditStatus.INCONCLUSIVE and finding.status == ViolationStatus.NEEDS_REVIEW:
+            v_status = ViolationStatus.INCONCLUSIVE
         session.add(
             Violation(
                 audit_run_id=audit_run.audit_run_id,
@@ -344,7 +503,7 @@ def process_transcript_event(
                 policy_version=finding.policy_version,
                 rule_id=finding.rule_id,
                 severity=finding.severity.value,
-                status=finding.status.value,
+                status=v_status.value,
                 detection_method=finding.detection_method.value,
                 speaker=finding.speaker.value,
                 evidence_text=finding.evidence_text,
@@ -355,20 +514,17 @@ def process_transcript_event(
             )
         )
 
-    # AI-only suspicion stored strictly as NEEDS_REVIEW recommendation with verified policy ID and span
     if (
         llm_result is not None
         and llm_result.ai_status == AIStatus.VIOLATION_SUSPECTED
         and not det_result.findings
         and llm_result.payload is not None
         and llm_result.payload.policy_id in det_result.policy_versions
+        and validated_llm_span is not None
     ):
         pol_id = llm_result.payload.policy_id
         pol_ver = det_result.policy_versions[pol_id]
-        if validated_llm_span is not None:
-            start_off, end_off, ev_text = validated_llm_span
-        else:
-            start_off, end_off, ev_text = 0, len(current_turn.text), current_turn.text
+        start_off, end_off, ev_text = validated_llm_span
         session.add(
             Violation(
                 audit_run_id=audit_run.audit_run_id,
@@ -388,38 +544,69 @@ def process_transcript_event(
                 rationale=llm_result.payload.rationale,
             )
         )
+    elif (
+        settings.ollama_guard_enabled
+        and llm_result is not None
+        and llm_result.guard_status == "UNSAFE"
+        and not det_result.findings
+        and "P05" in det_result.policy_versions
+    ):
+        session.add(
+            Violation(
+                audit_run_id=audit_run.audit_run_id,
+                call_id=current_turn.call_id,
+                event_id=current_turn.event_id,
+                policy_id="P05",
+                policy_version=det_result.policy_versions["P05"],
+                rule_id="LLAMA_GUARD_UNSAFE",
+                severity=ViolationSeverity.HIGH.value,
+                status=ViolationStatus.NEEDS_REVIEW.value,
+                detection_method=DetectionMethod.LLM_CONTEXTUAL.value,
+                speaker=current_turn.speaker.value,
+                evidence_text=current_turn.text,
+                start_offset=0,
+                end_offset=len(current_turn.text),
+                event_timestamp=current_turn.timestamp,
+                rationale="Secondary Llama Guard classifier flagged unsafe content for human review.",
+            )
+        )
 
-    db_event.processing_status = "PROCESSED"
-    db_event.processed_at = completed_at
-    if db_event.sequence_number > call.last_processed_sequence:
-        call.last_processed_sequence = db_event.sequence_number
+    db_event_ref = session.execute(
+        select(TranscriptEvent).where(TranscriptEvent.event_id == event_id)
+    ).scalar_one()
+    db_event_ref.processing_status = "PROCESSED"
+    db_event_ref.processed_at = completed_at
+    if db_event_ref.sequence_number > call_final.last_processed_sequence:
+        call_final.last_processed_sequence = db_event_ref.sequence_number
+    call_final.audit_generation = new_generation
 
     all_run_statuses = list(
-        session.execute(select(AuditRun.final_status).where(AuditRun.call_id == call.call_id)).scalars()
+        session.execute(select(AuditRun.final_status).where(AuditRun.call_id == call_final.call_id)).scalars()
     )
-    call.status = _compute_call_status(all_run_statuses)
-    call.updated_at = completed_at
+    call_final.status = _compute_call_status(all_run_statuses)
+    call_final.updated_at = completed_at
+
+    _enqueue_audit_result_outbox(session, audit_run, settings)
 
     try:
         session.commit()
     except IntegrityError:
         session.rollback()
-        existing_run = session.execute(
+        return session.execute(
             select(AuditRun).where(
-                AuditRun.event_id == db_event.event_id,
+                AuditRun.event_id == db_event_ref.event_id,
                 AuditRun.policy_bundle_version == effective_bundle.bundle_version,
             )
         ).scalar_one()
-        return existing_run
 
     logger.info(
         "Completed audit run for transcript event",
         extra={
             "extra_data": {
                 "audit_run_id": audit_run.audit_run_id,
-                "call_id": call.call_id,
-                "event_id": db_event.event_id,
-                "sequence_number": db_event.sequence_number,
+                "call_id": call_final.call_id,
+                "event_id": db_event_ref.event_id,
+                "sequence_number": db_event_ref.sequence_number,
                 "final_status": audit_run.final_status,
                 "policy_bundle_version": audit_run.policy_bundle_version,
                 "latency_ms": audit_run.latency_ms,

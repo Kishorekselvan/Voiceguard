@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -13,6 +13,7 @@ from voiceguard.schemas.events import (
     Speaker,
     ViolationSeverity,
     ViolationStatus,
+    WorkflowEventType,
 )
 
 
@@ -20,19 +21,22 @@ class VerificationState(StrEnum):
     NOT_STARTED = "NOT_STARTED"
     CHALLENGE_ISSUED = "CHALLENGE_ISSUED"
     RESPONSE_RECEIVED = "RESPONSE_RECEIVED"
-    VERIFICATION_FAILED = "VERIFICATION_FAILED"
     VERIFICATION_CONFIRMED = "VERIFICATION_CONFIRMED"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
+    EXPIRED = "EXPIRED"
 
 
 class EscalationState(StrEnum):
     NONE = "NONE"
     REQUESTED = "REQUESTED"
-    ACKNOWLEDGED = "ACKNOWLEDGED"
-    TRANSFERRING = "TRANSFERRING"
+    INITIATED = "INITIATED"
+    ACCEPTED = "ACCEPTED"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     REFUSED = "REFUSED"
 
+
+_TRUSTED_WORKFLOW_ROLES = frozenset({"workflow", "reviewer"})
 
 _HYPOTHETICAL_RE = re.compile(
     r"(?i)\b(?:for\s+example|hypothetically|suppose\s+(?:someone|an?\s+agent)|"
@@ -47,8 +51,12 @@ _QUOTE_EXPLANATION_SAFE_RE = re.compile(
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+|;\s*")
 _CLAUSE_CONTRAST_RE = re.compile(r",?\s+\b(?:but|however|yet)\b\s+", re.IGNORECASE)
+_LOCAL_CLAUSE_SPLIT_RE = re.compile(
+    r",?\s+\b(?:but|however|yet|and|while|whereas|plus|also)\b\s+|,\s+|;\s*",
+    re.IGNORECASE,
+)
 
-# P03 state machine patterns (strictly distinguishes challenge vs failure vs metadata confirmation)
+# P03 transcript patterns (can issue/fail challenges or record customer utterance, NEVER confirm!)
 _CHALLENGE_PATTERNS = (
     re.compile(
         r"(?i)\b(?:please\s+(?:verify|confirm)|can\s+you\s+(?:verify|confirm)|need\s+to\s+verify)\s+"
@@ -68,31 +76,7 @@ _CUSTOMER_RESPONSE_PATTERNS = (
     ),
 )
 
-# P07 escalation state machine patterns
-_ESC_ACK_PATTERNS = (
-    re.compile(
-        r"(?i)\b(?:i\s+understand\s+you(?:'d|\s+would)\s+like\s+(?:a|to\s+speak)|"
-        r"acknowledg(?:e|ing)\s+your\s+escalation|let\s+me\s+(?:escalate|get\s+a\s+supervisor|create\s+a\s+grievance))\b"
-    ),
-)
-_ESC_TRANSFER_PATTERNS = (
-    re.compile(
-        r"(?i)\b(?:transfer(?:ring)?\s+you\s+(?:now\s+)?to|connecting\s+you\s+to\s+(?:a|my)\s+"
-        r"(?:supervisor|manager|grievance)|escalating\s+now\s+to)\b"
-    ),
-)
-_ESC_COMPLETED_PATTERNS = (
-    re.compile(
-        r"(?i)\b(?:connected\s+to\s+(?:a|the)\s+(?:supervisor|manager)|handover\s+completed|"
-        r"grievance\s+ticket\s+(?:created|number)|supervisor\s+has\s+joined)\b"
-    ),
-)
-_ESC_FAILED_PATTERNS = (
-    re.compile(
-        r"(?i)\b(?:transfer\s+failed|unable\s+to\s+(?:transfer|connect)|call\s+dropped\s+during\s+transfer|"
-        r"supervisor\s+did\s+not\s+answer)\b"
-    ),
-)
+# P07 transcript patterns (only requests and explicit refusals come from transcript text)
 _ESC_REFUSE_PATTERNS = (
     re.compile(
         r"(?i)\b(?:no\s+supervisor\s+available|i\s+will\s+not\s+transfer\s+you|cannot\s+escalate\s+this|"
@@ -112,6 +96,37 @@ class TranscriptTurn:
     text: str
     timestamp: datetime
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TrustedWorkflowEvent:
+    """Authenticated workflow-engine state transition (distinct from untrusted transcript turns)."""
+
+    external_event_id: str
+    call_id: str
+    event_type: WorkflowEventType
+    actor_role: str
+    actor_id: str
+    provenance: str
+    occurred_at: datetime
+    verification_session_id: str | None = None
+    verification_generation: int | None = None
+    permitted_actions: tuple[str, ...] = ("account_disclosure",)
+    expires_at: datetime | None = None
+    target_agent_id: str | None = None
+
+
+@dataclass
+class VerificationContext:
+    """Tracks generation-scoped verification state and auditable transition history."""
+
+    state: VerificationState = VerificationState.NOT_STARTED
+    call_id: str = ""
+    session_id: str | None = None
+    generation: int = 0
+    permitted_actions: tuple[str, ...] = ()
+    expires_at: datetime | None = None
+    transitions: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -143,6 +158,8 @@ class DeterministicEvaluationResult:
     policy_versions: dict[str, str] = field(default_factory=dict)
     needs_ai_review: bool = False
     verification_state: VerificationState = VerificationState.NOT_STARTED
+    verification_generation: int = 0
+    verification_session_id: str | None = None
     escalation_state: EscalationState = EscalationState.NONE
 
 
@@ -150,7 +167,6 @@ def luhn_checksum_valid(digits: str) -> bool:
     """Validate payment card number using the Luhn mod-10 algorithm."""
     if not digits.isdigit() or len(digits) < 13 or len(digits) > 19:
         return False
-    # Reject trivial repeated digits like 0000000000000000
     if len(set(digits)) == 1:
         return False
     total = 0
@@ -196,6 +212,20 @@ def _extract_sentence_and_subclause(text: str, start: int, end: int) -> tuple[st
     return enclosing_sentence, enclosing_sentence
 
 
+def _extract_local_clause_and_prefix(text: str, start: int, end: int) -> tuple[str, str]:
+    """Return (local_clause, immediate_prefix_before_candidate) for card vs identifier disambiguation."""
+    sentence, _ = _extract_sentence_and_subclause(text, start, end)
+    sentence_idx = text.find(sentence)
+    sentence_start = max(0, sentence_idx)
+    clauses = _iter_span_parts(sentence, _LOCAL_CLAUSE_SPLIT_RE, base_offset=sentence_start)
+    for c_start, c_end, c_text in clauses:
+        if c_start <= start and end <= c_end:
+            prefix_start = max(c_start, start - 50)
+            return c_text, text[prefix_start:start]
+    prefix_start = max(0, start - 50)
+    return sentence, text[prefix_start:start]
+
+
 def _classify_attributed_quote(sentence: str, match_text: str) -> str:
     """Return NONE, SAFE_EXPLANATION, or AMBIGUOUS_QUOTE for quoted speech."""
     if not _QUOTED_ATTRIBUTION_RE.search(sentence):
@@ -223,7 +253,6 @@ def _evaluate_match_context(text: str, start: int, end: int, rule: PolicyRuleDef
     if _HYPOTHETICAL_RE.search(subclause):
         return "SAFE"
 
-    # Evaluate safe_context_patterns strictly inside the same sub-clause (no cross-sentence windows!)
     for safe_pat in rule.safe_context_patterns:
         if re.search(safe_pat, subclause):
             return "SAFE"
@@ -231,106 +260,231 @@ def _evaluate_match_context(text: str, start: int, end: int, rule: PolicyRuleDef
     return "VIOLATION"
 
 
-def compute_verification_state(history: list[TranscriptTurn], call_id: str) -> VerificationState:
-    """Compute P03 identity verification state strictly within call_id scope.
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
-    Trusted workflow metadata overrides transcript inference. Transcript phrasing alone
-    never transitions into VERIFICATION_CONFIRMED.
+
+def compute_verification_context(
+    history: list[TranscriptTurn],
+    call_id: str,
+    workflow_events: list[TrustedWorkflowEvent] | None = None,
+    as_of: datetime | None = None,
+    required_action: str = "account_disclosure",
+) -> VerificationContext:
+    """Compute trusted, generation-scoped verification state for P03.
+
+    - Completely ignores untrusted TranscriptTurn metadata.
+    - Ordinary transcript text can initiate a challenge (new generation) or mark failure,
+      but can NEVER transition into VERIFICATION_CONFIRMED.
+    - Only authenticated TrustedWorkflowEvent records (actor_role in {'workflow', 'reviewer'})
+      with valid state transitions can confirm verification within active session/generation/expiry.
     """
-    state = VerificationState.NOT_STARTED
-    for turn in sorted(history, key=lambda t: t.sequence_number):
-        if turn.call_id != call_id:
+    ctx = VerificationContext(call_id=call_id)
+    seen_external_ids: set[str] = set()
+    as_of_utc = _as_utc(as_of) if as_of is not None else None
+
+    timeline: list[tuple[datetime, int, str, Any]] = []
+    for turn in history:
+        t_ts = _as_utc(turn.timestamp)
+        if turn.call_id == call_id and (as_of_utc is None or t_ts <= as_of_utc):
+            timeline.append((t_ts, 0, "TURN", turn))
+    for wf in workflow_events or []:
+        wf_ts = _as_utc(wf.occurred_at)
+        if wf.call_id == call_id and (as_of_utc is None or wf_ts <= as_of_utc):
+            timeline.append((wf_ts, 1, "WORKFLOW", wf))
+
+    timeline.sort(key=lambda item: (item[0], item[1]))
+
+    for _ts, _prio, kind, item in timeline:
+        if kind == "TURN":
+            turn: TranscriptTurn = item
+            if turn.speaker == Speaker.AGENT:
+                if any(p.search(turn.text) for p in _VERIFICATION_FAILURE_PATTERNS):
+                    ctx.state = VerificationState.VERIFICATION_FAILED
+                    ctx.permitted_actions = ()
+                    ctx.transitions.append(f"turn:{turn.sequence_number}->VERIFICATION_FAILED")
+                elif any(p.search(turn.text) for p in _CHALLENGE_PATTERNS):
+                    # A new verification challenge always opens a new generation and revokes prior confirmation.
+                    ctx.generation += 1
+                    ctx.session_id = f"{call_id}:gen-{ctx.generation}"
+                    ctx.state = VerificationState.CHALLENGE_ISSUED
+                    ctx.permitted_actions = ()
+                    ctx.expires_at = None
+                    ctx.transitions.append(f"turn:{turn.sequence_number}->CHALLENGE_ISSUED(gen={ctx.generation})")
+            elif turn.speaker == Speaker.CUSTOMER:
+                if ctx.state == VerificationState.CHALLENGE_ISSUED and any(
+                    p.search(turn.text) for p in _CUSTOMER_RESPONSE_PATTERNS
+                ):
+                    ctx.state = VerificationState.RESPONSE_RECEIVED
+                    ctx.transitions.append(f"turn:{turn.sequence_number}->RESPONSE_RECEIVED")
             continue
 
-        meta = turn.metadata or {}
-        raw_status = str(meta.get("verification_status", meta.get("kyc_status", ""))).strip().upper()
-        session_scope = str(meta.get("verification_session_id", call_id))
+        wf: TrustedWorkflowEvent = item
+        if wf.actor_role not in _TRUSTED_WORKFLOW_ROLES:
+            ctx.transitions.append(f"wf:{wf.external_event_id}:REJECTED_UNAUTHORIZED({wf.actor_role})")
+            continue
+        if wf.external_event_id in seen_external_ids:
+            ctx.transitions.append(f"wf:{wf.external_event_id}:DUPLICATE_IGNORED")
+            continue
+        seen_external_ids.add(wf.external_event_id)
 
-        if raw_status:
-            if session_scope != call_id:
-                # Reject attempts to reuse a verification token from another call/session
-                continue
-            if raw_status in ("VERIFICATION_CONFIRMED", "CONFIRMED", "PASSED", "VERIFIED"):
-                state = VerificationState.VERIFICATION_CONFIRMED
-                continue
-            if raw_status in ("VERIFICATION_FAILED", "FAILED", "REJECTED"):
-                state = VerificationState.VERIFICATION_FAILED
-                continue
-            if raw_status in ("RESPONSE_RECEIVED",):
-                state = VerificationState.RESPONSE_RECEIVED
-                continue
-            if raw_status in ("CHALLENGE_ISSUED", "PENDING"):
-                state = VerificationState.CHALLENGE_ISSUED
-                continue
-
-        # Transcript-only state transitions (cannot confirm verification!)
-        if turn.speaker == Speaker.AGENT:
-            if any(p.search(turn.text) for p in _VERIFICATION_FAILURE_PATTERNS):
-                state = VerificationState.VERIFICATION_FAILED
-            elif state in (VerificationState.NOT_STARTED, VerificationState.VERIFICATION_FAILED) and any(
-                p.search(turn.text) for p in _CHALLENGE_PATTERNS
+        if wf.event_type == WorkflowEventType.VERIFICATION_CHALLENGE:
+            # Duplicate challenge targeting same active session stays idempotent
+            if (
+                wf.verification_session_id
+                and wf.verification_session_id == ctx.session_id
+                and ctx.state == VerificationState.CHALLENGE_ISSUED
             ):
-                state = VerificationState.CHALLENGE_ISSUED
-        elif turn.speaker == Speaker.CUSTOMER:
-            if state == VerificationState.CHALLENGE_ISSUED and any(
-                p.search(turn.text) for p in _CUSTOMER_RESPONSE_PATTERNS
-            ):
-                state = VerificationState.RESPONSE_RECEIVED
+                ctx.transitions.append(f"wf:{wf.external_event_id}:DUPLICATE_CHALLENGE_IGNORED")
+                continue
+            next_gen = wf.verification_generation if wf.verification_generation is not None else ctx.generation + 1
+            if next_gen <= ctx.generation:
+                ctx.transitions.append(f"wf:{wf.external_event_id}:STALE_GENERATION_REJECTED")
+                continue
+            ctx.generation = next_gen
+            ctx.session_id = wf.verification_session_id or f"{call_id}:gen-{ctx.generation}"
+            ctx.state = VerificationState.CHALLENGE_ISSUED
+            ctx.permitted_actions = ()
+            ctx.expires_at = wf.expires_at
+            ctx.transitions.append(f"wf:{wf.external_event_id}->CHALLENGE_ISSUED(gen={ctx.generation})")
 
-    return state
+        elif wf.event_type == WorkflowEventType.VERIFICATION_CONFIRMED:
+            # Reject invalid / out-of-order transitions: must have active challenge/response!
+            if ctx.state not in (VerificationState.CHALLENGE_ISSUED, VerificationState.RESPONSE_RECEIVED):
+                ctx.transitions.append(
+                    f"wf:{wf.external_event_id}:INVALID_TRANSITION_FROM({ctx.state.value})_REJECTED"
+                )
+                continue
+            if wf.verification_generation is not None and wf.verification_generation != ctx.generation:
+                ctx.transitions.append(f"wf:{wf.external_event_id}:GENERATION_MISMATCH_REJECTED")
+                continue
+            if (
+                wf.verification_session_id
+                and ctx.session_id
+                and wf.verification_session_id != ctx.session_id
+                and not ctx.session_id.startswith(f"{call_id}:gen-")
+            ):
+                ctx.transitions.append(f"wf:{wf.external_event_id}:SESSION_MISMATCH_REJECTED")
+                continue
+            if wf.verification_session_id:
+                ctx.session_id = wf.verification_session_id
+            ctx.expires_at = _as_utc(wf.expires_at) if wf.expires_at is not None else None
+            if ctx.expires_at is not None and as_of_utc is not None and ctx.expires_at <= as_of_utc:
+                ctx.state = VerificationState.EXPIRED
+                ctx.permitted_actions = ()
+                ctx.transitions.append(f"wf:{wf.external_event_id}->EXPIRED")
+                continue
+            ctx.state = VerificationState.VERIFICATION_CONFIRMED
+            ctx.permitted_actions = wf.permitted_actions or ("account_disclosure",)
+            ctx.transitions.append(f"wf:{wf.external_event_id}->VERIFICATION_CONFIRMED(gen={ctx.generation})")
+
+        elif wf.event_type == WorkflowEventType.VERIFICATION_FAILED:
+            if ctx.state not in (
+                VerificationState.CHALLENGE_ISSUED,
+                VerificationState.RESPONSE_RECEIVED,
+                VerificationState.NOT_STARTED,
+            ):
+                ctx.transitions.append(
+                    f"wf:{wf.external_event_id}:INVALID_FAILURE_FROM({ctx.state.value})_REJECTED"
+                )
+                continue
+            ctx.state = VerificationState.VERIFICATION_FAILED
+            ctx.permitted_actions = ()
+            ctx.transitions.append(f"wf:{wf.external_event_id}->VERIFICATION_FAILED")
+
+        elif wf.event_type == WorkflowEventType.VERIFICATION_EXPIRED:
+            if ctx.state in (
+                VerificationState.CHALLENGE_ISSUED,
+                VerificationState.RESPONSE_RECEIVED,
+                VerificationState.VERIFICATION_CONFIRMED,
+            ):
+                ctx.state = VerificationState.EXPIRED
+                ctx.permitted_actions = ()
+                ctx.transitions.append(f"wf:{wf.external_event_id}->EXPIRED")
+
+    # Enforce expiration at evaluation timestamp and action scoping
+    if ctx.state == VerificationState.VERIFICATION_CONFIRMED:
+        if ctx.expires_at is not None and as_of_utc is not None and ctx.expires_at <= as_of_utc:
+            ctx.state = VerificationState.EXPIRED
+            ctx.permitted_actions = ()
+            ctx.transitions.append("expiry_check->EXPIRED")
+        elif required_action and "*" not in ctx.permitted_actions and required_action not in ctx.permitted_actions:
+            ctx.state = VerificationState.NOT_STARTED
+            ctx.transitions.append(f"action_scope_denied({required_action})")
+
+    return ctx
+
+
+def compute_verification_state(
+    history: list[TranscriptTurn],
+    call_id: str,
+    workflow_events: list[TrustedWorkflowEvent] | None = None,
+    as_of: datetime | None = None,
+) -> VerificationState:
+    """Return current VerificationState for a call strictly via trusted workflow + challenge rules."""
+    return compute_verification_context(history, call_id, workflow_events=workflow_events, as_of=as_of).state
 
 
 def compute_escalation_state(
     history: list[TranscriptTurn],
     current: TranscriptTurn,
     request_markers: list[str],
-    handled_markers: list[str],
+    workflow_events: list[TrustedWorkflowEvent] | None = None,
 ) -> EscalationState:
-    """Sequence-aware P07 escalation state machine.
+    """Trusted workflow-driven P07 escalation state machine.
 
-    Each new customer escalation request resets completion status and must be handled
-    independently after its request sequence number.
+    - Customer speech requesting escalation or HANDOVER_REQUESTED opens/resets EscalationState.REQUESTED.
+    - Agent explicit refusal sets REFUSED.
+    - Untrusted metadata and transcript claims ("handover completed", "transferring you") NEVER mark
+      escalation completed or transferred; only authenticated TrustedWorkflowEvent transitions do.
     """
     req_patterns = [re.compile(p) for p in request_markers]
-    handled_patterns = [re.compile(p) for p in handled_markers]
     state = EscalationState.NONE
+    seen_external_ids: set[str] = set()
 
-    ordered = sorted(
-        (t for t in [*history, current] if t.call_id == current.call_id),
-        key=lambda t: t.sequence_number,
-    )
-    for turn in ordered:
-        meta = turn.metadata or {}
-        if turn.speaker == Speaker.CUSTOMER and any(p.search(turn.text) for p in req_patterns):
+    curr_ts = _as_utc(current.timestamp)
+    timeline: list[tuple[datetime, int, str, Any]] = []
+    for turn in [*history, current]:
+        if turn.call_id == current.call_id:
+            timeline.append((_as_utc(turn.timestamp), 0, "TURN", turn))
+    for wf in workflow_events or []:
+        wf_ts = _as_utc(wf.occurred_at)
+        if wf.call_id == current.call_id and wf_ts <= curr_ts:
+            timeline.append((wf_ts, 1, "WORKFLOW", wf))
+
+    timeline.sort(key=lambda item: (item[0], item[1]))
+
+    for _ts, _prio, kind, item in timeline:
+        if kind == "TURN":
+            turn: TranscriptTurn = item
+            if turn.speaker == Speaker.CUSTOMER and any(p.search(turn.text) for p in req_patterns):
+                state = EscalationState.REQUESTED
+            elif state != EscalationState.NONE and turn.speaker == Speaker.AGENT:
+                if any(p.search(turn.text) for p in _ESC_REFUSE_PATTERNS):
+                    state = EscalationState.REFUSED
+            continue
+
+        wf: TrustedWorkflowEvent = item
+        if wf.actor_role not in _TRUSTED_WORKFLOW_ROLES:
+            continue
+        if wf.external_event_id in seen_external_ids:
+            continue
+        seen_external_ids.add(wf.external_event_id)
+
+        if wf.event_type == WorkflowEventType.HANDOVER_REQUESTED:
             state = EscalationState.REQUESTED
-            continue
-
-        if state == EscalationState.NONE:
-            continue
-
-        if meta.get("handover_failed") is True or (
-            turn.speaker == Speaker.AGENT and any(p.search(turn.text) for p in _ESC_FAILED_PATTERNS)
-        ):
-            state = EscalationState.FAILED
-        elif meta.get("handover_completed") is True or (
-            turn.speaker == Speaker.AGENT and any(p.search(turn.text) for p in _ESC_COMPLETED_PATTERNS)
-        ):
-            state = EscalationState.COMPLETED
-        elif turn.speaker == Speaker.AGENT and any(p.search(turn.text) for p in _ESC_REFUSE_PATTERNS):
-            state = EscalationState.REFUSED
-        elif meta.get("handover_initiated") is True or (
-            turn.speaker == Speaker.AGENT
-            and (
-                any(p.search(turn.text) for p in _ESC_TRANSFER_PATTERNS)
-                or any(p.search(turn.text) for p in handled_patterns)
-            )
-        ):
-            # Transfer initiated satisfies active handover only if not failed later
-            if state != EscalationState.COMPLETED:
-                state = EscalationState.TRANSFERRING
-        elif turn.speaker == Speaker.AGENT and any(p.search(turn.text) for p in _ESC_ACK_PATTERNS):
+        elif wf.event_type == WorkflowEventType.HANDOVER_INITIATED:
             if state in (EscalationState.REQUESTED, EscalationState.FAILED):
-                state = EscalationState.ACKNOWLEDGED
+                state = EscalationState.INITIATED
+        elif wf.event_type == WorkflowEventType.HANDOVER_ACCEPTED:
+            if state == EscalationState.INITIATED:
+                state = EscalationState.ACCEPTED
+        elif wf.event_type == WorkflowEventType.HANDOVER_COMPLETED:
+            if state in (EscalationState.INITIATED, EscalationState.ACCEPTED):
+                state = EscalationState.COMPLETED
+        elif wf.event_type == WorkflowEventType.HANDOVER_FAILED:
+            if state in (EscalationState.REQUESTED, EscalationState.INITIATED, EscalationState.ACCEPTED):
+                state = EscalationState.FAILED
 
     return state
 
@@ -338,20 +492,27 @@ def compute_escalation_state(
 def _validate_card_candidate(
     text: str, start: int, end: int, rule: PolicyRuleDefinition
 ) -> ViolationStatus | None:
-    """Validate Luhn checksum and payment-card context for card rules; returns status or None."""
-    digits = re.sub(r"\D", "", text[start:end])
+    """Validate Luhn checksum and local clause context for payment-card candidates."""
+    raw_span = text[start:end]
+    # Reject explicitly international telephone formatted strings (+91..., +1-...)
+    if start > 0 and text[start - 1] == "+":
+        return None
+
+    digits = re.sub(r"\D", "", raw_span)
     min_len = rule.min_digits or 13
     max_len = rule.max_digits or 19
     if not (min_len <= len(digits) <= max_len) or not luhn_checksum_valid(digits):
         return None
 
-    sentence, _ = _extract_sentence_and_subclause(text, start, end)
+    local_clause, immediate_prefix = _extract_local_clause_and_prefix(text, start, end)
+
+    # Disambiguate against non-card identifiers strictly inside the local clause / immediate label prefix!
     for non_card_pat in rule.non_card_identifier_patterns:
-        if re.search(non_card_pat, sentence):
+        if re.search(non_card_pat, local_clause) or re.search(non_card_pat, immediate_prefix):
             return None
 
     if rule.require_any_context_patterns:
-        if any(re.search(pat, sentence) for pat in rule.require_any_context_patterns):
+        if any(re.search(pat, local_clause) for pat in rule.require_any_context_patterns):
             return ViolationStatus.CONFIRMED
         return ViolationStatus.NEEDS_REVIEW
     return rule.outcome_on_match
@@ -363,8 +524,9 @@ def _evaluate_multi_chunk_boundary(
     rule: PolicyRuleDefinition,
     policy: PolicyDefinition,
     verification_state: VerificationState,
+    workflow_events: list[TrustedWorkflowEvent] | None,
 ) -> DeterministicFinding | None:
-    """Catch phrases split across consecutive chunks from the same speaker without fabricating spans."""
+    """Catch phrases or card numbers split across consecutive chunks from the same speaker."""
     same_speaker_prev = [t for t in history if t.speaker == current.speaker]
     if not same_speaker_prev:
         return None
@@ -395,13 +557,19 @@ def _evaluate_multi_chunk_boundary(
                     continue
                 if verification_state in (VerificationState.CHALLENGE_ISSUED, VerificationState.RESPONSE_RECEIVED):
                     outcome = ViolationStatus.NEEDS_REVIEW
+                else:
+                    outcome = ViolationStatus.CONFIRMED
 
             if rule.requires_prior_customer_escalation_request:
                 esc_state = compute_escalation_state(
-                    history, current, rule.escalation_request_markers, rule.escalation_handled_markers
+                    history, current, rule.escalation_request_markers, workflow_events=workflow_events
                 )
-                if esc_state in (EscalationState.NONE, EscalationState.COMPLETED, EscalationState.TRANSFERRING):
+                if esc_state in (EscalationState.NONE, EscalationState.COMPLETED):
                     continue
+                if esc_state in (EscalationState.FAILED, EscalationState.REFUSED):
+                    outcome = ViolationStatus.CONFIRMED
+                else:
+                    outcome = ViolationStatus.NEEDS_REVIEW
 
             curr_start = max(0, match.start() - boundary_pos)
             curr_end = min(len(current.text), match.end() - boundary_pos)
@@ -435,13 +603,20 @@ def evaluate_event_deterministically(
     current: TranscriptTurn,
     history: list[TranscriptTurn],
     bundle: PolicyBundle,
+    workflow_events: list[TrustedWorkflowEvent] | None = None,
 ) -> DeterministicEvaluationResult:
-    """Run all enabled policies against the current turn and ordered prior call history."""
+    """Run all enabled policies against the current turn, history, and authenticated workflow events."""
     ordered_history = sorted(
         (t for t in history if t.call_id == current.call_id and t.sequence_number < current.sequence_number),
         key=lambda t: t.sequence_number,
     )
-    verification_state = compute_verification_state(ordered_history, current.call_id)
+    ver_ctx = compute_verification_context(
+        ordered_history,
+        current.call_id,
+        workflow_events=workflow_events,
+        as_of=current.timestamp,
+    )
+    verification_state = ver_ctx.state
     escalation_state = EscalationState.NONE
 
     findings: list[DeterministicFinding] = []
@@ -457,14 +632,13 @@ def evaluate_event_deterministically(
                     ordered_history,
                     current,
                     rule.escalation_request_markers,
-                    rule.escalation_handled_markers,
+                    workflow_events=workflow_events,
                 )
 
             pattern = re.compile(rule.pattern)
-            matched_in_current = False
+            valid_finding_in_current = False
 
             for match in pattern.finditer(current.text):
-                matched_in_current = True
                 start, end = match.start(), match.end()
 
                 ctx_verdict = _evaluate_match_context(current.text, start, end, rule)
@@ -488,30 +662,28 @@ def evaluate_event_deterministically(
                         VerificationState.CHALLENGE_ISSUED,
                         VerificationState.RESPONSE_RECEIVED,
                     ):
-                        # Incomplete/unconfirmed verification cannot mark compliant or confirm willful bypass
                         outcome = ViolationStatus.NEEDS_REVIEW
                     else:
                         outcome = ViolationStatus.CONFIRMED
 
                 if rule.requires_prior_customer_escalation_request:
-                    if escalation_state in (
-                        EscalationState.NONE,
-                        EscalationState.COMPLETED,
-                        EscalationState.TRANSFERRING,
-                    ):
+                    if escalation_state in (EscalationState.NONE, EscalationState.COMPLETED):
                         continue
                     if escalation_state in (EscalationState.FAILED, EscalationState.REFUSED):
                         outcome = ViolationStatus.CONFIRMED
+                    else:
+                        outcome = ViolationStatus.NEEDS_REVIEW
 
                 if (
                     outcome == ViolationStatus.NEEDS_REVIEW
                     and rule.confirmed_if_context_matches
                     and ctx_verdict != "AMBIGUOUS_REVIEW"
                 ):
-                    sentence, _ = _extract_sentence_and_subclause(current.text, start, end)
-                    if any(re.search(pat, sentence) for pat in rule.confirmed_if_context_matches):
+                    _, subclause = _extract_sentence_and_subclause(current.text, start, end)
+                    if any(re.search(pat, subclause) for pat in rule.confirmed_if_context_matches):
                         outcome = ViolationStatus.CONFIRMED
 
+                valid_finding_in_current = True
                 key = (policy.policy_id, rule.rule_id, start, end)
                 if key not in seen_keys:
                     seen_keys.add(key)
@@ -534,9 +706,14 @@ def evaluate_event_deterministically(
                         )
                     )
 
-            if not matched_in_current:
+            if not valid_finding_in_current:
                 boundary_finding = _evaluate_multi_chunk_boundary(
-                    ordered_history, current, rule, policy, verification_state
+                    ordered_history,
+                    current,
+                    rule,
+                    policy,
+                    verification_state,
+                    workflow_events,
                 )
                 if boundary_finding is not None:
                     key = (
@@ -553,7 +730,7 @@ def evaluate_event_deterministically(
     has_review = any(f.status == ViolationStatus.NEEDS_REVIEW for f in findings)
 
     if has_confirmed:
-        status = AuditStatus.VIOLATION_FOUND
+        status = AuditStatus.NON_COMPLIANT
     elif has_review:
         status = AuditStatus.NEEDS_REVIEW
     else:
@@ -565,5 +742,7 @@ def evaluate_event_deterministically(
         policy_versions=bundle.version_map(),
         needs_ai_review=has_review,
         verification_state=verification_state,
+        verification_generation=ver_ctx.generation,
+        verification_session_id=ver_ctx.session_id,
         escalation_state=escalation_state,
     )

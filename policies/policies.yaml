@@ -1,4 +1,4 @@
-bundle_version: "2026.12.04-v2"
+bundle_version: "2026.12.04-v3"
 provenance: "VoiceGuard Prototype Assumptions (Not Yubi-approved production policy)"
 policies:
   - policy_id: P01
@@ -7,7 +7,7 @@ policies:
     severity: CRITICAL
     applicable_speaker: agent
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.1.0"
+    version: "1.2.0"
     source_provenance: "Prototype policy derived from general financial privacy & PCI-DSS/DPDP hygiene assumptions"
     enabled: true
     approved_by_yubi: false
@@ -27,7 +27,7 @@ policies:
         require_any_context_patterns:
           - '(?i)\b(?:card|credit\s+card|debit\s+card|visa|mastercard|rupay|amex|cvv|expiry|card\s+number)\b'
         non_card_identifier_patterns:
-          - '(?i)\b(?:order|tracking|reference|ticket|case|application|invoice|awb|utr|ref|transaction|shipment)\s*(?:id|number|no\.?|#)?\b'
+          - '(?i)\b(?:order|tracking|reference|ticket|case|application|invoice|awb|utr|ref|transaction|shipment|phone|telephone|mobile|cell|fax)\s*(?:id|number|no\.?|#)?\b'
         safe_context_patterns:
           - '(?i)\b(?:masked|ending in|last four|last 4|xxxx|x{4,})\b'
           - '(?i)\b(?:do not|don''t|never)\s+(?:share|disclose|read)\b'

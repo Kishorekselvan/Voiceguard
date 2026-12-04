@@ -8,21 +8,24 @@ from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from voiceguard.config import Settings, get_settings
 from voiceguard.database.models import Base
 
 
 def create_db_engine(settings: Settings | None = None) -> Engine:
-    """Create SQLAlchemy engine configured for PostgreSQL or SQLite."""
+    """Create SQLAlchemy engine configured for PostgreSQL, file SQLite, or StaticPool :memory: SQLite."""
     cfg = settings or get_settings()
     url = cfg.database_url
     if url.startswith("sqlite"):
-        return create_engine(
-            url,
-            connect_args={"check_same_thread": False},
-            future=True,
-        )
+        kwargs: dict = {
+            "connect_args": {"check_same_thread": False},
+            "future": True,
+        }
+        if ":memory:" in url:
+            kwargs["poolclass"] = StaticPool
+        return create_engine(url, **kwargs)
     return create_engine(
         url,
         pool_size=cfg.db_pool_size,
@@ -41,9 +44,7 @@ def run_migrations(database_url: str | None = None, alembic_ini_path: str | Path
     """Run Alembic migrations to head as the authoritative schema initialization mechanism."""
     url = database_url or get_settings().database_url
     if ":memory:" in url:
-        engine = create_engine(url, connect_args={"check_same_thread": False}, future=True)
-        Base.metadata.create_all(bind=engine)
-        engine.dispose()
+        # In-memory SQLite must be initialized on the active StaticPool engine via init_db(engine).
         return
 
     ini_path = Path(alembic_ini_path)
@@ -67,7 +68,7 @@ def run_migrations(database_url: str | None = None, alembic_ini_path: str | Path
 
 
 def init_db(engine: Engine) -> None:
-    """Create tables directly on an existing engine (used primarily for in-memory SQLite tests)."""
+    """Create tables directly on an existing engine (used for StaticPool :memory: SQLite)."""
     Base.metadata.create_all(bind=engine)
 
 

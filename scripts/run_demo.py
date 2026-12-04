@@ -142,7 +142,10 @@ def main() -> int:
         )
 
         t0 = time.perf_counter()
+        workflow_token = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", REVIEWER_TOKEN))
+        wf_headers = {"Authorization": f"Bearer {workflow_token}"} if workflow_token else {}
         for scenario in scenarios:
+            wf_by_seq = {int(w["after_sequence"]): w["payload"] for w in scenario.get("workflow_events", [])}
             for ev in scenario["events"]:
                 resp = client.post("/api/v1/events", json=ev)
                 resp.raise_for_status()
@@ -151,6 +154,18 @@ def main() -> int:
                     f"  [INGESTED] call={ack['call_id']} seq={ack['sequence_number']} "
                     f"event={ack['event_id']} duplicate={ack['duplicate']}"
                 )
+                seq_num = int(ev["sequence_number"])
+                if seq_num in wf_by_seq:
+                    wf_resp = client.post(
+                        f"/api/v1/calls/{ev['call_id']}/workflow-events",
+                        json=wf_by_seq[seq_num],
+                        headers=wf_headers,
+                    )
+                    wf_resp.raise_for_status()
+                    print(
+                        f"  [WORKFLOW] call={ev['call_id']} type={wf_by_seq[seq_num]['event_type']} "
+                        f"external_id={wf_by_seq[seq_num]['external_event_id']}"
+                    )
 
         deadline = time.time() + 90.0
         expected_calls = {sc["events"][0]["call_id"]: sc for sc in scenarios}

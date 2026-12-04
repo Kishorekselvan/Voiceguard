@@ -8,7 +8,8 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash voiceguard
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -20,6 +21,9 @@ COPY datasets ./datasets
 COPY data ./data
 COPY scripts ./scripts
 COPY src ./src
+
+RUN chown -R voiceguard:voiceguard /app
+USER voiceguard
 
 EXPOSE 8000
 

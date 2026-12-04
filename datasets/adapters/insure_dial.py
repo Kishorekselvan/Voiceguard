@@ -1,9 +1,9 @@
 """Adapter interface for INSURE-Dial insurance dialogue records."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
-from datasets.adapters.base import DatasetAdapter, DatasetGovernanceNote
+from datasets.adapters.base import DatasetAdapter, DatasetGovernanceNote, normalize_utc_timestamp
 
 from voiceguard.schemas.events import Speaker, TranscriptEventIn
 
@@ -34,7 +34,7 @@ class InsureDialAdapter(DatasetAdapter):
     def normalize_record(self, record: dict[str, Any]) -> list[TranscriptEventIn]:
         call_id = str(record["dialogue_id"])
         agent_id = str(record.get("representative_id", "insure-agent"))
-        base_ts = datetime.fromisoformat(str(record.get("timestamp", "2026-12-04T00:00:00+00:00"))).astimezone(UTC)
+        base_ts = normalize_utc_timestamp(record.get("timestamp", "2026-12-04T00:00:00+00:00"))
         utterances = record.get("utterances", [])
 
         events: list[TranscriptEventIn] = []
@@ -42,6 +42,7 @@ class InsureDialAdapter(DatasetAdapter):
             sp_raw = str(utt.get("speaker", "policyholder")).lower()
             speaker = Speaker.AGENT if sp_raw in ("agent", "insurer", "advisor") else Speaker.CUSTOMER
             turn_label = str(utt.get("compliance_tag", "compliant"))
+            mapped_policies, unmapped = self.classify_labels([turn_label])
             events.append(
                 TranscriptEventIn(
                     event_id=f"insure-{call_id}-{idx}",
@@ -54,7 +55,8 @@ class InsureDialAdapter(DatasetAdapter):
                     metadata={
                         "dataset": "INSURE-Dial",
                         "raw_tag": turn_label,
-                        "mapped_policies": self.map_label_to_policies(turn_label),
+                        "mapped_policies": mapped_policies,
+                        "extensions": {"unmapped_labels": unmapped} if unmapped else {},
                     },
                 )
             )

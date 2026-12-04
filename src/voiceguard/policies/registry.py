@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from voiceguard.database.models import Policy, PolicyVersion
+from voiceguard.database.models import Policy, PolicyBundleRecord, PolicyVersion
 from voiceguard.schemas.events import DetectionMethod, ViolationSeverity, ViolationStatus
 
 
@@ -159,7 +159,19 @@ def load_policy_bundle(path: str | Path) -> PolicyBundle:
 
 
 def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
-    """Synchronize policy registry to PostgreSQL while enforcing strict version immutability."""
+    """Synchronize policy registry and whole-bundle provenance/checksum while enforcing immutability."""
+    bundle_checksum = compute_bundle_checksum(bundle)
+    existing_bundle_rec = session.get(PolicyBundleRecord, bundle.bundle_version)
+    if existing_bundle_rec is not None:
+        if (
+            existing_bundle_rec.bundle_checksum != bundle_checksum
+            or existing_bundle_rec.provenance != bundle.provenance
+        ):
+            raise PolicyImmutabilityError(
+                f"Policy bundle version '{bundle.bundle_version}' is immutable and already exists "
+                "with different content or provenance."
+            )
+
     existing_bundle_rows = (
         session.execute(select(PolicyVersion).where(PolicyVersion.bundle_version == bundle.bundle_version))
         .scalars()
@@ -177,8 +189,6 @@ def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
 
     for pol in bundle.policies:
         checksum = incoming_checksums[pol.policy_id][1]
-
-        # Reject modifying an individual (policy_id, version) across bundles with different content
         same_pol_ver_rows = (
             session.execute(
                 select(PolicyVersion).where(
@@ -233,11 +243,21 @@ def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
                     approved_by_yubi=pol.approved_by_yubi,
                 )
             )
+
+    if existing_bundle_rec is None:
+        session.add(
+            PolicyBundleRecord(
+                bundle_version=bundle.bundle_version,
+                provenance=bundle.provenance,
+                bundle_checksum=bundle_checksum,
+                policy_count=len(bundle.policies),
+            )
+        )
     session.commit()
 
 
 def load_bundle_for_version(session: Session, bundle_version: str) -> PolicyBundle:
-    """Reconstruct the immutable PolicyBundle snapshot from DB; never falls back to current YAML."""
+    """Reconstruct immutable PolicyBundle from DB and verify bundle-level checksum & provenance."""
     rows = (
         session.execute(select(PolicyVersion).where(PolicyVersion.bundle_version == bundle_version))
         .scalars()
@@ -258,6 +278,24 @@ def load_bundle_for_version(session: Session, bundle_version: str) -> PolicyBund
         policies.append(pol)
 
     policies.sort(key=lambda p: p.policy_id)
+    bundle_rec = session.get(PolicyBundleRecord, bundle_version)
+    if bundle_rec is not None:
+        if len(policies) != bundle_rec.policy_count:
+            raise PolicyImmutabilityError(
+                f"Policy bundle '{bundle_version}' is incomplete: "
+                f"expected {bundle_rec.policy_count}, found {len(policies)}."
+            )
+        reconstructed = PolicyBundle(
+            bundle_version=bundle_version,
+            provenance=bundle_rec.provenance,
+            policies=policies,
+        )
+        if compute_bundle_checksum(reconstructed) != bundle_rec.bundle_checksum:
+            raise PolicyImmutabilityError(
+                f"Bundle-level checksum mismatch for stored snapshot '{bundle_version}'."
+            )
+        return reconstructed
+
     return PolicyBundle(
         bundle_version=bundle_version,
         provenance=rows[0].source_provenance,

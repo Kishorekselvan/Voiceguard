@@ -48,7 +48,9 @@ def collect_metrics(session: Session) -> MetricsOut:
     total_audit_runs = session.execute(select(func.count(AuditRun.audit_run_id))).scalar_one()
     total_violations = session.execute(select(func.count(Violation.violation_id))).scalar_one()
     confirmed_violations = session.execute(
-        select(func.count(Violation.violation_id)).where(Violation.status == "CONFIRMED")
+        select(func.count(Violation.violation_id)).where(
+            Violation.status.in_(["CONFIRMED", "RESOLVED_NON_COMPLIANT"])
+        )
     ).scalar_one()
     needs_review_findings = session.execute(
         select(func.count(Violation.violation_id)).where(Violation.status == "NEEDS_REVIEW")

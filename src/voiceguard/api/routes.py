@@ -1,17 +1,27 @@
-"""FastAPI route definitions with auth protection, partial-success batching, and audit queries."""
+"""FastAPI route definitions with auth protection, partial-success batching, workflow & readiness checks."""
 
+from confluent_kafka.admin import AdminClient
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from voiceguard.api.auth import require_ingest_auth, require_reviewer_auth
+from voiceguard.api.auth import require_ingest_auth, require_reviewer_auth, require_workflow_auth
 from voiceguard.database.models import AuditRun, Call, TranscriptEvent, Violation
 from voiceguard.database.session import check_db_health
-from voiceguard.ingestion.service import DuplicateConflictError, ingest_transcript_event
+from voiceguard.ingestion.service import (
+    AgentMismatchError,
+    CallNotFoundError,
+    DuplicateConflictError,
+    InvalidWorkflowTransitionError,
+    ingest_transcript_event,
+    ingest_workflow_event,
+    resolve_call_reviews,
+)
 from voiceguard.messaging.outbox_publisher import recover_outbox_events
 from voiceguard.observability.metrics import collect_metrics
+from voiceguard.observability.redis_cache import RateLimiterUnavailableError
 from voiceguard.schemas.events import (
     AIStatus,
     AuditRunOut,
@@ -24,6 +34,7 @@ from voiceguard.schemas.events import (
     MetricsOut,
     PoliciesResponseOut,
     PolicySummaryOut,
+    ReviewResolutionIn,
     Speaker,
     TranscriptEventAck,
     TranscriptEventBatchIn,
@@ -31,6 +42,8 @@ from voiceguard.schemas.events import (
     ViolationOut,
     ViolationSeverity,
     ViolationStatus,
+    WorkflowEventAck,
+    WorkflowEventIn,
 )
 
 router = APIRouter()
@@ -45,11 +58,24 @@ def get_db(request: Request):
         session.close()
 
 
+def _check_kafka_health(bootstrap_servers: str, timeout_seconds: float) -> bool:
+    admin = AdminClient({"bootstrap.servers": bootstrap_servers})
+    meta = admin.list_topics(timeout=timeout_seconds)
+    return len(meta.brokers) > 0
+
+
 def _enforce_rate_limit(request: Request) -> None:
     redis_cache = getattr(request.app.state, "redis_cache", None)
-    if redis_cache is not None and redis_cache.enabled:
+    if redis_cache is not None:
         client_host = request.client.host if request.client else "unknown"
-        if not redis_cache.allow_request(client_host):
+        try:
+            allowed = redis_cache.allow_request(client_host)
+        except RateLimiterUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Rate limit exceeded",
@@ -58,11 +84,13 @@ def _enforce_rate_limit(request: Request) -> None:
 
 @router.get("/health", tags=["system"])
 def health() -> dict[str, str]:
+    """Lightweight liveness probe (no external dependency checks)."""
     return {"status": "ok", "service": "VoiceGuard"}
 
 
 @router.get("/ready", tags=["system"])
 def ready(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
+    """Readiness probe verifying PostgreSQL, Policy Registry, Kafka (when enabled), and required Redis."""
     try:
         db_ok = check_db_health(db)
     except Exception as exc:  # noqa: BLE001
@@ -78,17 +106,41 @@ def ready(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
             detail="Policy registry not loaded",
         )
 
-    redis_cache = getattr(request.app.state, "redis_cache", None)
     settings = request.app.state.settings
+    kafka_status = "disabled"
+    if settings.kafka_enabled:
+        try:
+            kafka_ok = _check_kafka_health(
+                settings.kafka_bootstrap_servers, settings.kafka_healthcheck_timeout_seconds
+            )
+            if not kafka_ok:
+                raise RuntimeError("No Kafka brokers available")
+            kafka_status = "ok"
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Kafka broker not ready: {exc}",
+            ) from exc
+
+    redis_cache = getattr(request.app.state, "redis_cache", None)
+    redis_connected = redis_cache.ping() if redis_cache else False
+    redis_required = bool(settings.redis_required or settings.app_env.strip().lower() == "production")
+    if redis_required and not redis_connected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Required Redis dependency not ready",
+        )
+
     return {
         "status": "ready",
         "database": "ok" if db_ok else "error",
+        "kafka": kafka_status,
         "policy_bundle_version": bundle.bundle_version,
         "policy_count": len(bundle.policies),
         "kafka_enabled": settings.kafka_enabled,
         "ai_enabled": settings.ai_enabled,
         "auth_enabled": settings.auth_enabled,
-        "redis_connected": redis_cache.ping() if redis_cache else False,
+        "redis_connected": redis_connected,
     }
 
 
@@ -111,6 +163,8 @@ def ingest_event(
         return result.ack
     except DuplicateConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except AgentMismatchError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
 @router.post(
@@ -174,7 +228,7 @@ def ingest_events_batch(
                     outbox_id=res.ack.outbox_id,
                 )
             )
-        except DuplicateConflictError as exc:
+        except (DuplicateConflictError, AgentMismatchError) as exc:
             rejected += 1
             results.append(
                 BatchItemResult(
@@ -207,6 +261,41 @@ def ingest_events_batch(
         rejected=rejected,
         results=results,
     )
+
+
+@router.post(
+    "/api/v1/calls/{call_id}/workflow-events",
+    response_model=WorkflowEventAck,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["workflow"],
+)
+def submit_workflow_event(
+    call_id: str,
+    payload: WorkflowEventIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    role: str = Depends(require_workflow_auth),
+) -> WorkflowEventAck:
+    _enforce_rate_limit(request)
+    try:
+        return ingest_workflow_event(db, call_id, payload, actor_role=role)
+    except CallNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (DuplicateConflictError, InvalidWorkflowTransitionError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post("/api/v1/calls/{call_id}/reviews/resolve", tags=["audits"])
+def resolve_reviews(
+    call_id: str,
+    payload: ReviewResolutionIn,
+    db: Session = Depends(get_db),
+    role: str = Depends(require_reviewer_auth),
+) -> dict[str, object]:
+    try:
+        return resolve_call_reviews(db, call_id, payload, actor_id=role)
+    except CallNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 def _build_call_summary(db: Session, call: Call) -> CallSummaryOut:
@@ -275,6 +364,8 @@ def get_call_audit(
                 ai_status=AIStatus(r.ai_status),
                 ai_model=r.ai_model,
                 ai_prompt_version=r.ai_prompt_version,
+                ai_guard_status=r.ai_guard_status,
+                ai_context_truncated=r.ai_context_truncated,
                 final_status=AuditStatus(r.final_status),
                 latency_ms=r.latency_ms,
                 started_at=r.started_at,

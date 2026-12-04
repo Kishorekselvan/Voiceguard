@@ -1,16 +1,23 @@
-"""Transactional outbox publisher with leases, bounded retries, and durable recovery."""
+"""Transactional outbox publisher with lease tokens, expired-lease recovery, and audit-result delivery."""
 
 import argparse
 import os
 import signal
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from voiceguard.config import Settings, get_settings
-from voiceguard.database.models import OutboxEvent, ProcessingFailure, TranscriptEvent
+from voiceguard.database.models import (
+    AuditResultOutbox,
+    OutboxEvent,
+    ProcessingFailure,
+    TranscriptEvent,
+)
 from voiceguard.database.session import create_db_engine, create_session_factory, run_migrations
 from voiceguard.messaging.kafka_client import (
     ConfluentKafkaProducer,
@@ -25,27 +32,29 @@ OUTBOX_DUE_STATUSES = ("PENDING", "RETRY_PENDING")
 OUTBOX_LEASE_SECONDS = 30
 
 
-def publish_pending_outbox_batch(
+def _publish_outbox_model_batch(
     session: Session,
+    model_cls: type[OutboxEvent] | type[AuditResultOutbox],
     producer: MessageProducer,
     settings: Settings,
     now: datetime | None = None,
     publisher_id: str | None = None,
+    mark_transcript_published: bool = False,
 ) -> int:
-    """Claim due outbox records with a lease, publish to Kafka, and transition states durably."""
     current_time = now or datetime.now(UTC)
-    lease_cutoff = current_time - timedelta(seconds=OUTBOX_LEASE_SECONDS)
+    lease_seconds = getattr(settings, "outbox_lease_seconds", OUTBOX_LEASE_SECONDS)
+    lease_cutoff = current_time - timedelta(seconds=lease_seconds)
     worker_tag = publisher_id or f"outbox-{os.getpid()}"
 
     stmt = (
-        select(OutboxEvent)
+        select(model_cls)
         .where(
             or_(
-                (OutboxEvent.status.in_(OUTBOX_DUE_STATUSES)) & (OutboxEvent.next_attempt_at <= current_time),
-                (OutboxEvent.status == "PUBLISHING") & (OutboxEvent.locked_at <= lease_cutoff),
+                (model_cls.status.in_(OUTBOX_DUE_STATUSES)) & (model_cls.next_attempt_at <= current_time),
+                (model_cls.status == "PUBLISHING") & (model_cls.locked_at <= lease_cutoff),
             )
         )
-        .order_by(OutboxEvent.created_at.asc())
+        .order_by(model_cls.created_at.asc())
         .limit(settings.outbox_batch_size)
     )
     if session.bind is not None and session.bind.dialect.name == "postgresql":
@@ -55,10 +64,14 @@ def publish_pending_outbox_batch(
     if not claimed:
         return 0
 
+    claimed_tokens: list[tuple[Any, str]] = []
     for ob in claimed:
+        tok = uuid4().hex
         ob.status = "PUBLISHING"
         ob.locked_at = current_time
         ob.locked_by = worker_tag
+        ob.lease_token = tok
+        claimed_tokens.append((ob, tok))
     session.commit()
 
     published_count = 0
@@ -75,39 +88,79 @@ def publish_pending_outbox_batch(
                 errors.append(str(exc))
 
     done_time = datetime.now(UTC)
-    for outbox, err in zip(claimed, errors, strict=True):
-        outbox.locked_at = None
-        outbox.locked_by = None
+    for (outbox, tok), err in zip(claimed_tokens, errors, strict=True):
         if err is None:
-            outbox.status = "PUBLISHED"
-            outbox.published_at = done_time
-            outbox.last_error = None
-            session.execute(
-                update(TranscriptEvent)
+            # Ownership-protected update: a stale publisher CANNOT overwrite a reclaimed lease!
+            res = session.execute(
+                update(model_cls)
                 .where(
-                    TranscriptEvent.event_id == outbox.event_id,
-                    TranscriptEvent.processing_status == "ACCEPTED",
+                    model_cls.outbox_id == outbox.outbox_id,
+                    model_cls.status == "PUBLISHING",
+                    model_cls.lease_token == tok,
                 )
-                .values(processing_status="PUBLISHED")
+                .values(
+                    status="PUBLISHED",
+                    published_at=done_time,
+                    locked_at=None,
+                    locked_by=None,
+                    lease_token=None,
+                    last_error=None,
+                )
             )
+            if res.rowcount == 0:
+                logger.warning(
+                    "Skipped stale outbox completion after lease reclamation",
+                    extra={"extra_data": {"outbox_id": outbox.outbox_id, "publisher_id": worker_tag}},
+                )
+                continue
+
+            if mark_transcript_published:
+                session.execute(
+                    update(TranscriptEvent)
+                    .where(
+                        TranscriptEvent.event_id == outbox.event_id,
+                        TranscriptEvent.processing_status == "ACCEPTED",
+                    )
+                    .values(processing_status="PUBLISHED")
+                )
             published_count += 1
         else:
-            outbox.retry_count += 1
-            outbox.last_error = err
-            backoff_ms = settings.kafka_retry_backoff_ms * (2 ** min(outbox.retry_count, 5))
-            outbox.next_attempt_at = done_time + timedelta(milliseconds=backoff_ms)
+            next_retry = outbox.retry_count + 1
+            backoff_ms = settings.kafka_retry_backoff_ms * (2 ** min(next_retry, 5))
+            next_attempt = done_time + timedelta(milliseconds=backoff_ms)
+            exhausted = next_retry >= settings.outbox_max_retries
+            new_status = "RECOVERABLE_FAILURE" if exhausted else "RETRY_PENDING"
 
-            exhausted = outbox.retry_count >= settings.outbox_max_retries
-            outbox.status = "RECOVERABLE_FAILURE" if exhausted else "RETRY_PENDING"
+            res = session.execute(
+                update(model_cls)
+                .where(
+                    model_cls.outbox_id == outbox.outbox_id,
+                    model_cls.status == "PUBLISHING",
+                    model_cls.lease_token == tok,
+                )
+                .values(
+                    status=new_status,
+                    retry_count=next_retry,
+                    last_error=err,
+                    next_attempt_at=next_attempt,
+                    locked_at=None,
+                    locked_by=None,
+                    lease_token=None,
+                )
+            )
+            if res.rowcount == 0:
+                continue
 
+            call_id = outbox.aggregate_id if hasattr(outbox, "aggregate_id") else outbox.call_id
+            stage_name = "OUTBOX_PUBLISH" if mark_transcript_published else "AUDIT_RESULT_OUTBOX"
             session.add(
                 ProcessingFailure(
                     event_id=outbox.event_id,
-                    call_id=outbox.aggregate_id,
-                    stage="OUTBOX_PUBLISH",
+                    call_id=call_id,
+                    stage=stage_name,
                     error_type="KafkaPublishError",
                     error_message=err,
-                    retry_count=outbox.retry_count,
+                    retry_count=next_retry,
                     is_dead_letter=False,
                     payload=outbox.payload,
                 )
@@ -118,8 +171,8 @@ def publish_pending_outbox_batch(
                     "extra_data": {
                         "outbox_id": outbox.outbox_id,
                         "event_id": outbox.event_id,
-                        "status": outbox.status,
-                        "retry_count": outbox.retry_count,
+                        "status": new_status,
+                        "retry_count": next_retry,
                         "error": err,
                     }
                 },
@@ -129,27 +182,95 @@ def publish_pending_outbox_batch(
     return published_count
 
 
-def recover_outbox_events(session: Session, include_dead_letter: bool = False) -> int:
-    """Safely requeue RECOVERABLE_FAILURE (and stale PUBLISHING/FAILED) records for replay."""
-    recoverable_statuses = ["RECOVERABLE_FAILURE", "FAILED", "PUBLISHING"]
-    if include_dead_letter:
-        recoverable_statuses.append("DEAD_LETTER")
-
-    rows = list(
-        session.execute(select(OutboxEvent).where(OutboxEvent.status.in_(recoverable_statuses))).scalars().all()
+def publish_pending_outbox_batch(
+    session: Session,
+    producer: MessageProducer,
+    settings: Settings,
+    now: datetime | None = None,
+    publisher_id: str | None = None,
+) -> int:
+    """Claim due intake outbox records with lease tokens and publish to Kafka."""
+    return _publish_outbox_model_batch(
+        session=session,
+        model_cls=OutboxEvent,
+        producer=producer,
+        settings=settings,
+        now=now,
+        publisher_id=publisher_id,
+        mark_transcript_published=True,
     )
-    now = datetime.now(UTC)
+
+
+def publish_pending_audit_result_outbox_batch(
+    session: Session,
+    producer: MessageProducer,
+    settings: Settings,
+    now: datetime | None = None,
+    publisher_id: str | None = None,
+) -> int:
+    """Claim due AuditResultOutbox records with lease tokens and publish notifications to Kafka."""
+    return _publish_outbox_model_batch(
+        session=session,
+        model_cls=AuditResultOutbox,
+        producer=producer,
+        settings=settings,
+        now=now,
+        publisher_id=publisher_id,
+        mark_transcript_published=False,
+    )
+
+
+def _recover_table_events(
+    session: Session,
+    model_cls: type[OutboxEvent] | type[AuditResultOutbox],
+    include_dead_letter: bool,
+    current_time: datetime,
+    lease_seconds: int,
+) -> int:
+    lease_cutoff = current_time - timedelta(seconds=lease_seconds)
+    terminal_statuses = ["RECOVERABLE_FAILURE", "FAILED"]
+    if include_dead_letter:
+        terminal_statuses.append("DEAD_LETTER")
+
+    rows = (
+        session.execute(
+            select(model_cls).where(
+                or_(
+                    model_cls.status.in_(terminal_statuses),
+                    (model_cls.status == "PUBLISHING")
+                    & ((model_cls.locked_at.is_(None)) | (model_cls.locked_at <= lease_cutoff)),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     for row in rows:
         row.status = "PENDING"
         row.retry_count = 0
-        row.next_attempt_at = now
+        row.next_attempt_at = current_time
         row.locked_at = None
         row.locked_by = None
+        row.lease_token = None
         row.last_error = None
-    if rows:
-        session.commit()
-    logger.info("Recovered outbox records to PENDING", extra={"extra_data": {"count": len(rows)}})
     return len(rows)
+
+
+def recover_outbox_events(
+    session: Session,
+    include_dead_letter: bool = False,
+    now: datetime | None = None,
+    lease_seconds: int = OUTBOX_LEASE_SECONDS,
+) -> int:
+    """Requeue RECOVERABLE_FAILURE/FAILED and ONLY genuinely expired PUBLISHING leases."""
+    current_time = now or datetime.now(UTC)
+    c1 = _recover_table_events(session, OutboxEvent, include_dead_letter, current_time, lease_seconds)
+    c2 = _recover_table_events(session, AuditResultOutbox, include_dead_letter, current_time, lease_seconds)
+    total = c1 + c2
+    if total:
+        session.commit()
+    logger.info("Recovered expired/failed outbox records to PENDING", extra={"extra_data": {"count": total}})
+    return total
 
 
 def requeue_failed_outbox_records(session: Session) -> int:
@@ -162,7 +283,7 @@ def run_outbox_publisher_loop(
     producer: MessageProducer,
     settings: Settings,
 ) -> None:
-    """Continuously poll and publish pending outbox events until SIGTERM/SIGINT."""
+    """Continuously poll and publish pending intake & audit-result outbox events."""
     running = True
 
     def _stop(_signum: int, _frame: object) -> None:
@@ -176,8 +297,9 @@ def run_outbox_publisher_loop(
     while running:
         try:
             with session_factory() as session:
-                count = publish_pending_outbox_batch(session, producer, settings)
-            if count == 0:
+                c_in = publish_pending_outbox_batch(session, producer, settings)
+                c_res = publish_pending_audit_result_outbox_batch(session, producer, settings)
+            if c_in == 0 and c_res == 0:
                 time.sleep(settings.outbox_poll_interval_seconds)
         except Exception as exc:  # noqa: BLE001
             logger.error("Outbox loop iteration error", extra={"extra_data": {"error": str(exc)}})
@@ -187,7 +309,7 @@ def run_outbox_publisher_loop(
 def main() -> None:
     parser = argparse.ArgumentParser(description="VoiceGuard Outbox Publisher")
     parser.add_argument(
-        "--recover", action="store_true", help="Requeue recoverable failed outbox records and exit"
+        "--recover", action="store_true", help="Requeue recoverable/expired outbox records and exit"
     )
     args = parser.parse_args()
 
@@ -199,7 +321,7 @@ def main() -> None:
 
     if args.recover:
         with session_factory() as session:
-            count = recover_outbox_events(session)
+            count = recover_outbox_events(session, lease_seconds=settings.outbox_lease_seconds)
         print(f"Recovered {count} outbox event(s) to PENDING.")
         return
 

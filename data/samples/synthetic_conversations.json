@@ -22,10 +22,7 @@
         "sequence_number": 2,
         "speaker": "customer",
         "text": "My name is Priya Nair and my date of birth is 14 May 1994. I also got an OTP SMS.",
-        "metadata": {
-          "channel": "voice-asr-sim",
-          "verification_status": "VERIFICATION_CONFIRMED"
-        }
+        "metadata": {"channel": "voice-asr-sim"}
       },
       {
         "event_id": "demo-c1-e3",
@@ -37,11 +34,25 @@
         "text": "Thank you for verifying your identity. Please do not share your OTP with anyone, including our staff. Your loan balance is INR 45,000, subject to standard terms and conditions.",
         "metadata": {"channel": "voice-asr-sim"}
       }
+    ],
+    "workflow_events": [
+      {
+        "after_sequence": 2,
+        "payload": {
+          "external_event_id": "demo-c1-wf-1",
+          "event_type": "VERIFICATION_CONFIRMED",
+          "actor_id": "kyc-engine",
+          "provenance": "voiceguard-demo-workflow",
+          "occurred_at": "2026-12-04T10:00:05Z",
+          "verification_session_id": "call-demo-compliant-001:gen-1",
+          "verification_generation": 1
+        }
+      }
     ]
   },
   {
     "scenario": "p02_otp_solicitation_and_p04_guarantee",
-    "expected_call_status": "VIOLATION_FOUND",
+    "expected_call_status": "NON_COMPLIANT",
     "expected_violations": [
       {
         "policy_id": "P04",
@@ -83,7 +94,7 @@
   },
   {
     "scenario": "p03_skip_verification_and_p01_unmasked_card",
-    "expected_call_status": "VIOLATION_FOUND",
+    "expected_call_status": "NON_COMPLIANT",
     "expected_violations": [
       {
         "policy_id": "P03",
@@ -125,7 +136,7 @@
   },
   {
     "scenario": "p05_coercion_and_p07_refuse_escalation",
-    "expected_call_status": "VIOLATION_FOUND",
+    "expected_call_status": "NON_COMPLIANT",
     "expected_violations": [
       {
         "policy_id": "P05",

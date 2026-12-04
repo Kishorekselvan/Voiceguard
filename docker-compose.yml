@@ -88,14 +88,17 @@ services:
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       POLICY_FILE_PATH: policies/policies.yaml
+      APP_ENV: ${APP_ENV:-development}
       AUTH_ENABLED: ${AUTH_ENABLED:-true}
       API_INGEST_TOKEN: ${API_INGEST_TOKEN:-dev-ingest-token}
       API_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
+      API_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
       AI_ENABLED: ${AI_ENABLED:-false}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       REDIS_ENABLED: ${REDIS_ENABLED:-false}
       REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-20000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -157,6 +160,7 @@ services:
     environment:
       VOICEGUARD_API_URL: http://api:8000
       VOICEGUARD_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
+      VOICEGUARD_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
       DEMO_SAMPLES_PATH: data/samples/synthetic_conversations.json
     restart: "no"
 

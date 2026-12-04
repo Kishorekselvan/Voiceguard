@@ -1,12 +1,21 @@
-"""Base dataset adapter interface and ASR-to-transcript boundary."""
+"""Base dataset adapter interface, explicit UTC timestamp normalization, and ASR boundary."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from voiceguard.schemas.events import TranscriptEventIn
+
+
+def normalize_utc_timestamp(raw: str | datetime) -> datetime:
+    """Parse ISO-8601 timestamp and normalize to UTC; naive timestamps are treated as UTC."""
+    dt = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -25,6 +34,23 @@ class DatasetAdapter(ABC):
     @abstractmethod
     def map_label_to_policies(self, raw_label: str) -> list[str]:
         """Map dataset-specific annotation labels to VoiceGuard prototype policy IDs."""
+
+    def classify_labels(self, raw_labels: list[str]) -> tuple[list[str], list[str]]:
+        """Return (mapped_policy_ids, unmapped_raw_labels) cleanly without guessing."""
+        mapped: list[str] = []
+        unmapped: list[str] = []
+        for lbl in raw_labels:
+            cleaned = str(lbl).strip()
+            if not cleaned or cleaned.lower() in ("compliant", "safe"):
+                continue
+            pols = self.map_label_to_policies(cleaned)
+            if pols:
+                for p in pols:
+                    if p not in mapped:
+                        mapped.append(p)
+            else:
+                unmapped.append(cleaned)
+        return mapped, unmapped
 
     @abstractmethod
     def normalize_record(self, record: dict[str, Any]) -> list[TranscriptEventIn]:

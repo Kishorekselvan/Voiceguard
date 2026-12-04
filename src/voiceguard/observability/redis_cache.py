@@ -1,9 +1,8 @@
-"""Optional Redis optimization layer for caching and rate limiting.
-
-PostgreSQL remains the sole source of truth; all Redis operations fail open safely.
-"""
+"""Optional Redis optimization layer with production fail-closed rate limiting support."""
 
 import json
+import threading
+import time
 from typing import Any
 
 import redis
@@ -14,12 +13,37 @@ from voiceguard.observability.logging import get_logger
 logger = get_logger(__name__)
 
 
+class RateLimiterUnavailableError(Exception):
+    """Raised when distributed rate limiting is required/fail-closed and Redis is unavailable."""
+
+
+class InMemoryRateLimiter:
+    """Thread-safe fixed-window fallback rate limiter for local single-process dev/testing."""
+
+    def __init__(self, limit_per_minute: int) -> None:
+        self._limit = limit_per_minute
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[int, int]] = {}
+
+    def allow(self, key: str) -> bool:
+        window = int(time.time() // 60)
+        with self._lock:
+            cur_win, count = self._buckets.get(key, (window, 0))
+            if cur_win != window:
+                count = 0
+                cur_win = window
+            count += 1
+            self._buckets[key] = (cur_win, count)
+            return count <= self._limit
+
+
 class RedisCacheClient:
-    """Gracefully degrading Redis client."""
+    """Redis client with configurable fail-closed rate limiting for production safety."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client: redis.Redis | None = None
+        self._local_limiter = InMemoryRateLimiter(settings.rate_limit_requests_per_minute)
         if settings.redis_enabled:
             try:
                 self._client = redis.Redis.from_url(
@@ -30,7 +54,7 @@ class RedisCacheClient:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Redis initialization failed; degrading gracefully",
+                    "Redis initialization failed",
                     extra={"extra_data": {"error": str(exc)}},
                 )
                 self._client = None
@@ -38,6 +62,14 @@ class RedisCacheClient:
     @property
     def enabled(self) -> bool:
         return self._client is not None
+
+    @property
+    def fail_closed(self) -> bool:
+        return bool(
+            self.settings.rate_limit_fail_closed
+            or self.settings.redis_required
+            or self.settings.app_env.strip().lower() == "production"
+        )
 
     def ping(self) -> bool:
         if self._client is None:
@@ -48,9 +80,13 @@ class RedisCacheClient:
             return False
 
     def allow_request(self, key: str) -> bool:
-        """Simple fixed-window rate limiter; fails open if Redis is unavailable."""
+        """Check fixed-window rate limit; fail-closed in production when Redis is unavailable."""
         if self._client is None:
-            return True
+            if self.fail_closed:
+                raise RateLimiterUnavailableError(
+                    "Distributed rate-limiter Redis is not configured or unavailable."
+                )
+            return self._local_limiter.allow(key)
         try:
             pipe = self._client.pipeline()
             bucket = f"vg:ratelimit:{key}"
@@ -58,8 +94,10 @@ class RedisCacheClient:
             pipe.expire(bucket, 60, nx=True)
             count, _ = pipe.execute()
             return int(count) <= self.settings.rate_limit_requests_per_minute
-        except Exception:  # noqa: BLE001
-            return True
+        except Exception as exc:  # noqa: BLE001
+            if self.fail_closed:
+                raise RateLimiterUnavailableError(f"Redis rate-limit check failed: {exc}") from exc
+            return self._local_limiter.allow(key)
 
     def get_json(self, key: str) -> dict[str, Any] | None:
         if self._client is None:

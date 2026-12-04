@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     auth_enabled: bool = True
     api_ingest_token: str | None = None
     api_reviewer_token: str | None = None
+    api_workflow_token: str | None = None
 
     # Database
     database_url: str = Field(default="postgresql+psycopg://voiceguard:voiceguard@127.0.0.1:5432/voiceguard")
@@ -35,7 +36,7 @@ class Settings(BaseSettings):
 
     # Kafka
     kafka_enabled: bool = True
-    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_bootstrap_servers: str = "127.0.0.1:9092"
     kafka_topic_call_events: str = "voiceguard.call-events"
     kafka_topic_audit_results: str = "voiceguard.audit-results"
     kafka_topic_retry: str = "voiceguard.call-events-retry"
@@ -43,13 +44,16 @@ class Settings(BaseSettings):
     kafka_consumer_group: str = "voiceguard-audit-workers"
     kafka_max_retries: int = 3
     kafka_retry_backoff_ms: int = 500
+    kafka_retry_max_backoff_ms: int = 15000
     ordering_wait_max_retries: int = 5
     ordering_retry_delay_ms: int = 200
+    kafka_healthcheck_timeout_seconds: float = 1.5
 
     # Outbox
     outbox_poll_interval_seconds: float = 0.25
     outbox_batch_size: int = 100
     outbox_max_retries: int = 5
+    outbox_lease_seconds: int = 30
 
     # Policies
     policy_file_path: str = str(Path("policies") / "policies.yaml")
@@ -65,11 +69,50 @@ class Settings(BaseSettings):
     ai_max_input_chars: int = 4000
     ai_prompt_version: str = "v1.0.0"
 
-    # Optional Redis
+    # Optional Redis / Rate Limiting
     redis_enabled: bool = False
-    redis_url: str = "redis://localhost:6379/0"
-    rate_limit_requests_per_minute: int = 6000
+    redis_required: bool = False
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    rate_limit_requests_per_minute: int = 1200
+    rate_limit_fail_closed: bool = False
     policy_cache_ttl_seconds: int = 60
+
+
+_INSECURE_PLACEHOLDER_TOKENS = frozenset(
+    {
+        "dev-ingest-token",
+        "dev-reviewer-token",
+        "dev-workflow-token",
+        "change-me-local-ingest-token",
+        "change-me-local-reviewer-token",
+        "change-me-local-workflow-token",
+    }
+)
+
+
+def validate_runtime_config(settings: Settings) -> None:
+    """Enforce strict production configuration and credential validation on startup."""
+    if settings.app_env.strip().lower() != "production":
+        return
+
+    if not settings.auth_enabled:
+        raise ValueError("Production configuration requires AUTH_ENABLED=true.")
+
+    for name, val in (
+        ("API_INGEST_TOKEN", settings.api_ingest_token),
+        ("API_REVIEWER_TOKEN", settings.api_reviewer_token),
+        ("API_WORKFLOW_TOKEN", settings.api_workflow_token),
+    ):
+        if not val or not val.strip():
+            raise ValueError(f"Production configuration requires {name} to be set.")
+        if val.strip() in _INSECURE_PLACEHOLDER_TOKENS or len(val.strip()) < 16:
+            raise ValueError(f"Production configuration rejects placeholder or weak {name}.")
+
+    if "voiceguard:voiceguard@" in settings.database_url:
+        raise ValueError("Production configuration rejects default development database credentials.")
+
+    if settings.redis_required and not settings.redis_enabled:
+        raise ValueError("Production configuration has REDIS_REQUIRED=true but REDIS_ENABLED=false.")
 
 
 @lru_cache(maxsize=1)

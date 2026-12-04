@@ -1,9 +1,9 @@
 """Adapter interface for NVIDIA Nemotron Content Safety Audio Dataset transcripts."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
-from datasets.adapters.base import DatasetAdapter, DatasetGovernanceNote
+from datasets.adapters.base import DatasetAdapter, DatasetGovernanceNote, normalize_utc_timestamp
 
 from voiceguard.schemas.events import AudioSegmentMetadata, Speaker, TranscriptEventIn
 
@@ -42,9 +42,7 @@ class NemotronSafetyAudioAdapter(DatasetAdapter):
     def normalize_record(self, record: dict[str, Any]) -> list[TranscriptEventIn]:
         call_id = str(record["sample_id"])
         agent_id = str(record.get("agent_id", "nemotron-speaker"))
-        base_ts = datetime.fromisoformat(str(record.get("recorded_at", "2026-12-04T00:00:00+00:00"))).astimezone(
-            UTC
-        )
+        base_ts = normalize_utc_timestamp(record.get("recorded_at", "2026-12-04T00:00:00+00:00"))
 
         segments = record.get("segments") or [
             {
@@ -61,6 +59,7 @@ class NemotronSafetyAudioAdapter(DatasetAdapter):
             sp_raw = str(seg.get("speaker", "agent")).lower()
             speaker = Speaker.AGENT if sp_raw in ("agent", "assistant") else Speaker.CUSTOMER
             labels = [str(lbl) for lbl in seg.get("safety_labels", [])]
+            mapped_policies, unmapped = self.classify_labels(labels)
             audio_ref = None
             if "audio_uri" in record:
                 audio_ref = AudioSegmentMetadata(
@@ -82,8 +81,9 @@ class NemotronSafetyAudioAdapter(DatasetAdapter):
                     text=str(seg["transcript"]),
                     metadata={
                         "dataset": "Nemotron-Content-Safety-Audio",
-                        "mapped_policies": [p for lbl in labels for p in self.map_label_to_policies(lbl)],
+                        "mapped_policies": mapped_policies,
                         "audio_segment": audio_ref,
+                        "extensions": {"unmapped_labels": unmapped} if unmapped else {},
                     },
                 )
             )

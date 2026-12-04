@@ -42,6 +42,7 @@ class Call(Base):
     agent_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     status: Mapped[str] = mapped_column(String(32), index=True, default="PENDING", nullable=False)
     last_processed_sequence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    audit_generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     active_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
@@ -52,6 +53,7 @@ class Call(Base):
     events: Mapped[list["TranscriptEvent"]] = relationship(back_populates="call")
     audit_runs: Mapped[list["AuditRun"]] = relationship(back_populates="call")
     violations: Mapped[list["Violation"]] = relationship(back_populates="call")
+    workflow_events: Mapped[list["WorkflowEvent"]] = relationship(back_populates="call")
 
 
 class TranscriptEvent(Base):
@@ -132,10 +134,13 @@ class AuditRun(Base):
     )
     policy_bundle_version: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     policy_versions_snapshot: Mapped[dict[str, str]] = mapped_column(JSONType, nullable=False)
+    audit_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     deterministic_status: Mapped[str] = mapped_column(String(32), nullable=False)
     ai_status: Mapped[str] = mapped_column(String(32), default="DISABLED", nullable=False)
     ai_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     ai_prompt_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_guard_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_context_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     ai_raw_response: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
     final_status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -218,9 +223,79 @@ class OutboxEvent(Base):
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     locked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkflowEvent(Base):
+    """Authenticated workflow-engine state transition events (verification, handover, transfer)."""
+
+    __tablename__ = "workflow_events"
+    __table_args__ = (Index("ix_workflow_call_occurred", "call_id", "occurred_at"),)
+
+    workflow_event_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    external_event_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    call_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("calls.call_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    event_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    verification_session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    verification_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    permitted_actions: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    provenance: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    call: Mapped["Call"] = relationship(back_populates="workflow_events")
+
+
+class AuditResultOutbox(Base):
+    """Transactional outbox for reliable audit-result Kafka notifications."""
+
+    __tablename__ = "audit_result_outbox"
+    __table_args__ = (
+        Index("ix_audit_outbox_status_next", "status", "next_attempt_at"),
+        Index("ix_audit_outbox_status_locked", "status", "locked_at"),
+    )
+
+    outbox_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    audit_run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("audit_runs.audit_run_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    call_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    event_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    topic: Mapped[str] = mapped_column(String(128), nullable=False)
+    partition_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="PENDING", nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PolicyBundleRecord(Base):
+    """Immutable bundle-level metadata, provenance, and whole-bundle SHA-256 checksum."""
+
+    __tablename__ = "policy_bundles"
+
+    bundle_version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provenance: Mapped[str] = mapped_column(Text, nullable=False)
+    bundle_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    policy_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 
 class ProcessingFailure(Base):

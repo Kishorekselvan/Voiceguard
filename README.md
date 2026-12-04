@@ -4,7 +4,7 @@
 
 VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using an event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), a **YAML-versioned contextual & state-machine rule engine**, and **optional local Ollama LLM** contextual review.
 
-> **Prototype Disclaimer**: All 7 compliance policies (`P01`–`P07`) in `policies/policies.yaml` (`bundle_version: "2026.12.04-v2"`) are illustrative prototype assumptions (`approved_by_yubi: false`) and are **not** confirmed Yubi internal policies. Raw audio ASR transcription is represented as a typed interface (`AudioSegmentMetadata`) and is not implemented in this prototype.
+> **Prototype Disclaimer**: All 7 compliance policies (`P01`–`P07`) in `policies/policies.yaml` (`bundle_version: "2026.12.04-v3"`) are illustrative prototype assumptions (`approved_by_yubi: false`) and are **not** confirmed Yubi internal policies. Raw audio ASR transcription is represented as a typed interface (`AudioSegmentMetadata`) and is not implemented in this prototype.
 
 ---
 
@@ -15,8 +15,8 @@ Transcript Sources (Synthetic / ASR Interface)
   ↓  POST /api/v1/events (or /batch) [Bearer / X-API-Key Auth]
 FastAPI Ingestion & Pydantic Validation
   ↓  Atomic PostgreSQL Intake (calls FOR UPDATE + transcript_events + outbox_events)
-PostgreSQL Durable Intake & Transactional Outbox (Alembic 0001 -> 0002)
-  ↓  Outbox Publisher (PUBLISHING lease + RETRY_PENDING + RECOVERABLE_FAILURE)
+PostgreSQL Durable Intake & Transactional Outbox (Alembic 0001 -> 0002 -> 0003)
+  ↓  Outbox Publisher (UUID lease_token + RETRY_PENDING + RECOVERABLE_FAILURE)
 Apache Kafka KRaft (voiceguard.call-events, keyed by call_id)
   ↓  Manual-commit Consumer Group (malformed-JSON safe, at-least-once + idempotent DB)
 Python Audit Worker
@@ -43,30 +43,31 @@ PostgreSQL Audit Results, Violations & Evidence Spans
 
 ## Database Schema & Migrations
 
-Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/0001_initial_schema.py` → `0002_outbox_lease.py`):
-- `calls`: `call_id` (PK), `agent_id`, `status`, `last_processed_sequence`, `active_policy_version`
+Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/0001_initial_schema.py` → `0002_outbox_lease.py` → `0003_security_hardening.py` with PostgreSQL `JSONB` columns):
+- `calls`: `call_id` (PK), `agent_id`, `status`, `last_processed_sequence`, `audit_generation`, `active_policy_version`
 - `transcript_events`: `id` (PK), `event_id` (UNIQUE), `call_id` (FK), `sequence_number` (`UNIQUE(call_id, sequence_number)`), `speaker`, `text`, `payload_hash`, `processing_status`
-- `policies` & `policy_versions`: immutable SHA-256 checksummed YAML policy snapshots per `bundle_version`
-- `audit_runs`: `audit_run_id` (PK), `call_id`, `event_id`, `policy_bundle_version`, `policy_versions_snapshot`, `deterministic_status`, `ai_status`, `final_status`, `latency_ms` (`UNIQUE(event_id, policy_bundle_version)`)
-- `violations`: exact `evidence_text`, `start_offset`, `end_offset`, `severity`, `status`, `detection_method`
-- `outbox_events`: leased transactional outbox queue (`PENDING` / `PUBLISHING` / `RETRY_PENDING` / `PUBLISHED` / `RECOVERABLE_FAILURE`) with `locked_at` and `locked_by`
+- `workflow_events`: authenticated `VERIFICATION_*` / `ESCALATION_*` / `AGENT_TRANSFER` events (`UNIQUE(call_id, external_event_id)`)
+- `policies`, `policy_versions`, & `policy_bundles`: immutable SHA-256 checksummed YAML policy & bundle provenance snapshots
+- `audit_runs`: `audit_run_id` (PK), `call_id`, `event_id`, `audit_generation`, `policy_bundle_version`, `policy_versions_snapshot`, `deterministic_status`, `ai_status`, `ai_guard_status`, `ai_context_truncated`, `final_status` (`COMPLIANT`/`NON_COMPLIANT`/`NEEDS_REVIEW`/`INCONCLUSIVE`), `latency_ms` (`UNIQUE(event_id, policy_bundle_version)`)
+- `violations`: exact `evidence_text`, `start_offset`, `end_offset`, `severity`, `status` (`CONFIRMED`/`NEEDS_REVIEW`/`INCONCLUSIVE`/`RESOLVED_COMPLIANT`/`RESOLVED_NON_COMPLIANT`), `detection_method`
+- `outbox_events` & `audit_result_outbox`: leased transactional outbox queues (`PENDING` / `PUBLISHING` / `RETRY_PENDING` / `PUBLISHED` / `RECOVERABLE_FAILURE`) with `locked_at`, `locked_by`, and UUID `lease_token`
 - `processing_failures`: durable trail for outbox errors, ordering waits, malformed payloads, and `DLQ` / `DLQ_PUBLISH_FAILED` events
 
 ---
 
-## Policy Catalog (Prototype Assumptions, `2026.12.04-v2`)
+## Policy Catalog (Prototype Assumptions, `2026.12.04-v3`)
 
 All policies carry `approved_by_yubi: false` in `policies/policies.yaml` and are documented in [policies/POLICY_CATALOG.md](policies/POLICY_CATALOG.md):
 
 | ID | Policy | Version | Severity | Method | Key Safeguards |
 |---|---|---|---|---|---|
-| `P01` | Data Privacy | `1.1.0` | `CRITICAL` | `DETERMINISTIC_CONTEXTUAL` | Luhn mod-10 + card context, excludes order/tracking/ref IDs, masks safe |
+| `P01` | Data Privacy | `1.2.0` | `CRITICAL` | `DETERMINISTIC_CONTEXTUAL` | Luhn mod-10 + card context, excludes order/tracking/phone/ref IDs, masks safe |
 | `P02` | Authentication & Security | `1.0.0` | `CRITICAL` | `DETERMINISTIC_CONTEXTUAL` | Localized sentence/contrast-clause safe-context filtering; framed quotes |
-| `P03` | Procedural Compliance | `1.1.0` | `HIGH` | `CONVERSATION_RULE` | Explicit `VerificationState` state machine scoped to `call_id` + session ID |
+| `P03` | Procedural Compliance | `1.2.0` | `HIGH` | `CONVERSATION_RULE` | Authenticated `VerificationContext` state machine with expiry & `audit_generation` |
 | `P04` | Financial Communication | `1.0.0` | `HIGH` | `DETERMINISTIC_CONTEXTUAL` | Separates hard guarantees (`CONFIRMED`) from disclaimers and `NEEDS_REVIEW` |
 | `P05` | Content Safety | `1.0.0` | `CRITICAL` | `DETERMINISTIC_CONTEXTUAL` | Coercion, threats, insults; ignores policy/quote disclaimers |
 | `P06` | Information Integrity | `1.0.0` | `MEDIUM` | `DETERMINISTIC_CONTEXTUAL` | False regulatory mandates vs optionality statements |
-| `P07` | Escalation & Handover | `1.1.0` | `HIGH` | `CONVERSATION_RULE` | Sequence-aware `EscalationState` resetting on each new customer request |
+| `P07` | Escalation & Handover | `1.2.0` | `HIGH` | `CONVERSATION_RULE` | Trusted `EscalationState` workflow events only (ignores transcript/metadata claims) |
 
 ---
 
@@ -75,7 +76,9 @@ All policies carry `approved_by_yubi: false` in `policies/policies.yaml` and are
 - **Role-Based API Tokens** (`AUTH_ENABLED=true` by default; constant-time `hmac.compare_digest` via `Authorization: Bearer <token>` or `X-API-Key: <token>`):
   - Public probes: `GET /health`, `GET /ready`
   - Ingestion token (`API_INGEST_TOKEN`) or Reviewer token: `POST /api/v1/events`, `POST /api/v1/events/batch`
-  - Reviewer-only (`API_REVIEWER_TOKEN`): `GET /api/v1/calls/{call_id}`, `GET /api/v1/calls/{call_id}/audit`, `GET /api/v1/violations`, `GET /api/v1/policies`, `GET /api/v1/metrics`, `POST /api/v1/admin/outbox/recover`
+  - Workflow token (`API_WORKFLOW_TOKEN`) or Reviewer token: `POST /api/v1/calls/{call_id}/workflow-events`
+  - Reviewer-only (`API_REVIEWER_TOKEN`): `GET /api/v1/calls/{call_id}`, `GET /api/v1/calls/{call_id}/audit`, `GET /api/v1/violations`, `GET /api/v1/policies`, `GET /api/v1/metrics`, `POST /api/v1/calls/{call_id}/reviews/resolve`, `POST /api/v1/admin/outbox/recover`
+- **Production Hardening (`docker-compose.prod.yml`)**: Non-root `voiceguard` container user, `validate_runtime_config()` startup enforcement (blocks default dev tokens, `AUTH_ENABLED=false`, or insecure `RATE_LIMIT_FAIL_CLOSED=false` in `APP_ENV=production`).
 - **Network & Logging Hygiene**: `docker-compose.yml` binds exposed ports exclusively to `127.0.0.1` (`restart: unless-stopped`), and structured JSON logs automatically redact transcript fields, card/PAN/Aadhaar/OTP patterns, and auth keys (`authorization`, `x-api-key`, `api_key`, `token`, `secret`).
 
 ---
@@ -137,19 +140,19 @@ Measured single-node prototype results (`benchmarks/reports/latest_benchmark.jso
 
 | Stage | Users / Duration | HTTP Fail % | API RPS | API P50 / P95 / P99 (ms) | Unique Events | Audited (excl. DLQ) | DLQ | E2E P50 / P95 / P99 (ms) | Eff. ev/s | Lag After Drain |
 |---|---|---:|---:|---|---:|---:|---:|---|---:|---:|
-| `stage1_smoke` | 10 / 15s | 0.0% | 56.24 | 33.0 / 170.0 / 280.0 | 569 | 569 (100.0%) | 0 | 282.83 / 569.56 / 699.19 | 35.00 | 0 |
-| `stage2_sustained` | 30 / 25s | 0.0% | 61.00 | 290.0 / 780.0 / 980.0 | 1,127 | 1,127 (100.0%) | 0 | 6,278.79 / 8,965.28 / 9,125.40 | 42.64 | 0 |
-| `stage3_burst` | 60 / 20s | 0.0% | 64.43 | 740.0 / 1,400.0 / 1,600.0 | 1,033 | 1,033 (100.0%) | 0 | 5,624.48 / 8,359.68 / 8,485.75 | 48.04 | 0 |
+| `stage1_smoke` | 10 / 15s | 0.0% | 59.59 | 30.0 / 130.0 / 300.0 | 616 | 616 (100.0%) | 0 | 4,811.85 / 7,771.44 / 7,856.45 | 38.37 | 0 |
+| `stage2_sustained` | 30 / 25s | 0.0% | 69.66 | 240.0 / 680.0 / 860.0 | 1,243 | 1,243 (100.0%) | 0 | 17,326.74 / 22,476.05 / 23,198.36 | 47.72 | 0 |
+| `stage3_burst` | 60 / 20s | 0.0% | 70.89 | 660.0 / 1,200.0 / 1,300.0 | 1,053 | 1,053 (100.0%) | 0 | 14,585.50 / 19,471.10 / 20,053.19 | 49.32 | 0 |
 
 ### Capacity Interpretation
 - **Modelled Target (Not Measured Yubi Traffic)**: ~116 events/s steady state (100,000 calls/day × 5 min × 1 event/3s), ~1,160 events/s 10× burst.
-- **Measured Single-Node Ceiling**: **64.43 HTTP RPS / 48.04 audited events/s** with `100.0%` audited completion, `0` DLQ, `0` duplicate findings, and `~8.0–8.8 ms` deterministic worker P50. Single-process Uvicorn intake and PostgreSQL row lock/outbox overhead dominate E2E latency under burst load.
+- **Measured Single-Node Ceiling**: **70.89 HTTP RPS / 49.32 audited events/s** with `100.0%` audited completion, `0` DLQ, `0` duplicate findings, and `~12.5–13.6 ms` deterministic worker P50. Single-process Uvicorn intake and PostgreSQL row lock/outbox overhead dominate E2E latency under burst load.
 
 ---
 
 ## Limitations and Future Work
 
 1. **Single-Broker Prototype**: Kafka RF=1 and single PostgreSQL instance are non-HA; dev tokens must be rotated before non-local use.
-2. **Prototype Policies**: Policies `P01`–`P07` (`2026.12.04-v2`) carry `approved_by_yubi: false`.
+2. **Prototype Policies**: Policies `P01`–`P07` (`2026.12.04-v3`) carry `approved_by_yubi: false`.
 3. **Text-Only Intake**: Real-time audio streaming / ASR integration (`AudioSegmentMetadata`) is future work.
 4. **Optional Ollama Inference**: No model weights are downloaded automatically (`AI_ENABLED=false` default; local Ollama stays gated to ambiguous `NEEDS_REVIEW` turns).

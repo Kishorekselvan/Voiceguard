@@ -98,7 +98,8 @@ def _query_db_stage_stats(since_ts: datetime) -> dict[str, object]:
                 "e2e_audit_p95_ms": round(float(row[4]), 2),
                 "e2e_audit_p99_ms": round(float(row[5]), 2),
                 "outcome_breakdown": {
-                    "confirmed_violation": outcome_counts.get("VIOLATION_FOUND", 0),
+                    "non_compliant": outcome_counts.get("NON_COMPLIANT", 0)
+                    + outcome_counts.get("VIOLATION_FOUND", 0),
                     "compliant": outcome_counts.get("COMPLIANT", 0),
                     "needs_review": outcome_counts.get("NEEDS_REVIEW", 0),
                     "inconclusive": outcome_counts.get("INCONCLUSIVE", 0),
@@ -179,7 +180,7 @@ def run_benchmark_stage(
     host_cpu_pct = round(psutil.cpu_percent(interval=0.1), 1)
     host_mem = psutil.virtual_memory()
 
-    drain_deadline = time.time() + 20.0
+    drain_deadline = time.time() + 60.0
     after_metrics: dict[str, object] = {}
     with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=headers) as client:
         while time.time() < drain_deadline:
@@ -307,20 +308,52 @@ def write_markdown_report(report: dict[str, object], md_path: Path) -> None:
     lines.append("")
     lines.append("## Outcome Breakdown by Stage")
     lines.append("")
-    lines.append("| Stage | Confirmed Violations | Compliant | Needs Review | Inconclusive | Duplicate Findings |")
+    lines.append("| Stage | Non-Compliant | Compliant | Needs Review | Inconclusive | Duplicate Findings |")
     lines.append("|---|---:|---:|---:|---:|---:|")
     for st in stages:  # type: ignore[attr-defined]
         ob = st["outcome_breakdown"]
         lines.append(
-            f"| `{st['stage']}` | {ob['confirmed_violation']} | {ob['compliant']} | "
+            f"| `{st['stage']}` | {ob['non_compliant']} | {ob['compliant']} | "
             f"{ob['needs_review']} | {ob['inconclusive']} | {st['duplicate_findings']} |"
         )
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main() -> None:
+def validate_benchmark_thresholds(
+    stages: list[dict[str, object]],
+    max_http_failure_pct: float = 0.0,
+    max_dlq: int = 0,
+    max_outbox_failed: int = 0,
+    min_audited_pct: float = 100.0,
+) -> list[str]:
+    """Enforce configurable benchmark failure, DLQ, outbox, and completion thresholds."""
+    failures: list[str] = []
+    for st in stages:
+        name = str(st["stage"])
+        if int(st["locust_exit_code"]) != 0:  # type: ignore[arg-type]
+            failures.append(f"[{name}] Locust exited with non-zero code {st['locust_exit_code']}")
+        if float(st["http_failure_rate_pct"]) > max_http_failure_pct:  # type: ignore[arg-type]
+            failures.append(
+                f"[{name}] HTTP failure rate {st['http_failure_rate_pct']}% > max {max_http_failure_pct}%"
+            )
+        if int(st["dead_lettered_events"]) > max_dlq:  # type: ignore[arg-type]
+            failures.append(f"[{name}] DLQ count {st['dead_lettered_events']} > max {max_dlq}")
+        if int(st["outbox_failed_events"]) > max_outbox_failed:  # type: ignore[arg-type]
+            failures.append(f"[{name}] Outbox failed count {st['outbox_failed_events']} > max {max_outbox_failed}")
+        if float(st["successfully_audited_pct"]) < min_audited_pct:  # type: ignore[arg-type]
+            failures.append(
+                f"[{name}] Audited completion {st['successfully_audited_pct']}% < min {min_audited_pct}%"
+            )
+    return failures
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description="Run VoiceGuard Locust benchmark profiles")
     parser.add_argument("--profile", choices=sorted(PROFILES.keys()), default="all")
+    parser.add_argument("--max-http-failure-pct", type=float, default=0.0)
+    parser.add_argument("--max-dlq", type=int, default=0)
+    parser.add_argument("--max-outbox-failed", type=int, default=0)
+    parser.add_argument("--min-audited-pct", type=float, default=100.0)
     args = parser.parse_args()
 
     results = []
@@ -330,9 +363,18 @@ def main() -> None:
         results.append(res)
         print(json.dumps(res, indent=2))
 
+    failures = validate_benchmark_thresholds(
+        results,
+        max_http_failure_pct=args.max_http_failure_pct,
+        max_dlq=args.max_dlq,
+        max_outbox_failed=args.max_outbox_failed,
+        min_audited_pct=args.min_audited_pct,
+    )
     report = {
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "api_url": API_URL,
+        "status": "FAILED" if failures else "PASSED",
+        "failures": failures,
         "modelled_assumptions": {
             "daily_calls_assumed": 100000,
             "steady_state_events_per_sec": 116,
@@ -351,7 +393,13 @@ def main() -> None:
     json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     write_markdown_report(report, md_path)
     print(f"Saved sanitized benchmark reports to {json_path} and {md_path}")
+    if failures:
+        print("BENCHMARK THRESHOLD FAILURES:")
+        for f in failures:
+            print(f"  * {f}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,4 +1,4 @@
-"""Structured JSON logging with automatic transcript and PII redaction."""
+"""Structured JSON logging with recursive container & traceback PII/secret redaction."""
 
 import json
 import logging
@@ -10,6 +10,7 @@ _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,16}\b")
 _PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 _AADHAAR_RE = re.compile(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b")
 _OTP_RE = re.compile(r"(?i)\b(otp|pin|cvv|password|passcode)\s*(?:is|:|=)?\s*\d{3,8}\b")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{6,}")
 
 SENSITIVE_KEYS = frozenset(
     {
@@ -20,41 +21,55 @@ SENSITIVE_KEYS = frozenset(
         "password",
         "otp",
         "cvv",
+        "pin",
         "authorization",
         "x-api-key",
         "api_key",
         "token",
         "secret",
+        "cookie",
+        "set-cookie",
     }
 )
 
 
 def redact_sensitive_text(value: str) -> str:
-    """Mask card numbers, PAN, Aadhaar, and inline credential numbers before logging."""
-    masked = _CARD_RE.sub("[REDACTED_CARD]", value)
+    """Mask card numbers, PAN, Aadhaar, Bearer tokens, and inline credential numbers."""
+    masked = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", value)
+    masked = _CARD_RE.sub("[REDACTED_CARD]", masked)
     masked = _PAN_RE.sub("[REDACTED_PAN]", masked)
     masked = _AADHAAR_RE.sub("[REDACTED_ID]", masked)
     masked = _OTP_RE.sub(r"\1=[REDACTED]", masked)
     return masked
 
 
+def _sanitize_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return sanitize_log_payload(val)
+    if isinstance(val, list):
+        return [_sanitize_value(item) for item in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_value(item) for item in val)
+    if isinstance(val, set):
+        return [_sanitize_value(item) for item in val]
+    if isinstance(val, str):
+        return redact_sensitive_text(val)
+    return val
+
+
 def sanitize_log_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of structured log extras with sensitive transcript text redacted."""
+    """Recursively sanitize dicts, lists, tuples, and strings in structured log extras."""
     clean: dict[str, Any] = {}
     for key, val in payload.items():
-        if key.lower() in SENSITIVE_KEYS:
+        if str(key).lower() in SENSITIVE_KEYS:
             clean[key] = "[REDACTED_TRANSCRIPT]"
-        elif isinstance(val, str):
-            clean[key] = redact_sensitive_text(val)
-        elif isinstance(val, dict):
-            clean[key] = sanitize_log_payload(val)
         else:
-            clean[key] = val
+            clean[key] = _sanitize_value(val)
     return clean
 
 
 class JsonFormatter(logging.Formatter):
-    """Emit single-line JSON log records with safe redaction."""
+    """Emit single-line JSON log records with safe redaction including tracebacks."""
 
     def format(self, record: logging.LogRecord) -> str:
         log_obj: dict[str, Any] = {
@@ -67,7 +82,7 @@ class JsonFormatter(logging.Formatter):
         if isinstance(extra, dict):
             log_obj["context"] = sanitize_log_payload(extra)
         if record.exc_info:
-            log_obj["exception"] = self.formatException(record.exc_info)
+            log_obj["exception"] = redact_sensitive_text(self.formatException(record.exc_info))
         return json.dumps(log_obj, default=str)
 
 

@@ -121,7 +121,6 @@ def test_invariant_5_sequence_ordering_preserved_across_retries(
         1,
         Speaker.AGENT,
         "Please verify your date of birth first.",
-        metadata={"verification_status": "VERIFICATION_CONFIRMED"},
     )
     e2 = _ev("inv5-e2", "inv-call-5", 2, Speaker.AGENT, "Your loan amount is 50000.")
 
@@ -130,6 +129,26 @@ def test_invariant_5_sequence_ordering_preserved_across_retries(
         ingest_transcript_event(session, e2, settings)
 
     # Simulate out-of-order broker arrival: publish seq=2 before seq=1
+    from voiceguard.database.models import WorkflowEvent
+
+    with session_factory() as session:
+        session.add(
+            WorkflowEvent(
+                external_event_id="inv5-wf-verify",
+                call_id="inv-call-5",
+                event_type="VERIFICATION_CONFIRMED",
+                verification_session_id="inv-call-5:gen-1",
+                verification_generation=1,
+                permitted_actions=["account_disclosure"],
+                actor_role="workflow",
+                actor_id="kyc-svc",
+                provenance="invariant-test",
+                payload_hash="inv5-hash",
+                payload={},
+                occurred_at=datetime(2026, 12, 4, 10, 0, 1, tzinfo=UTC),
+            )
+        )
+        session.commit()
     broker.publish(
         settings.kafka_topic_call_events,
         "inv-call-5",
@@ -168,7 +187,7 @@ def test_invariant_6_and_7_llm_cannot_override_critical_or_fail_to_compliant(
         timestamp=datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC),
     )
     det_crit = evaluate_event_deterministically(crit_turn, [], policy_bundle)
-    assert det_crit.status == AuditStatus.VIOLATION_FOUND
+    assert det_crit.status == AuditStatus.NON_COMPLIANT
 
     safe_cfg = Settings(database_url="sqlite+pysqlite:///:memory:", ai_enabled=True)
     safe_transport = httpx.MockTransport(
@@ -190,7 +209,7 @@ def test_invariant_6_and_7_llm_cannot_override_critical_or_fail_to_compliant(
         "agent", crit_turn.text, ["P02"]
     )
     final_6, _ = aggregate_decision(det_crit, llm_safe)
-    assert final_6 == AuditStatus.VIOLATION_FOUND
+    assert final_6 == AuditStatus.NON_COMPLIANT
 
     # Invariant 7: Ambiguous turn + LLM timeout/failure -> INCONCLUSIVE (never COMPLIANT)
     amb_turn = TranscriptTurn(

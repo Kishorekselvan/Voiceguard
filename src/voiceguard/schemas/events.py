@@ -1,10 +1,45 @@
-"""Pydantic schemas for transcript ingestion, audit results, policies, and future ASR integration."""
+"""Pydantic schemas for transcript ingestion, trusted workflow events, audit results, and policies."""
 
+import json
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+MAX_METADATA_BYTES = 4096
+MAX_METADATA_DEPTH = 4
+MAX_METADATA_COLLECTION_LEN = 25
+
+FORBIDDEN_UNTRUSTED_METADATA_KEYS = frozenset(
+    {
+        "verification_status",
+        "kyc_status",
+        "verification_session_id",
+        "verification_generation",
+        "verification_expires_at",
+        "verified",
+        "handover_completed",
+        "handover_initiated",
+        "handover_accepted",
+        "handover_failed",
+        "agent_transfer_authorized",
+    }
+)
+
+ALLOWED_TRANSCRIPT_METADATA_KEYS = frozenset(
+    {
+        "channel",
+        "source",
+        "lang",
+        "benchmark",
+        "dataset",
+        "raw_tag",
+        "mapped_policies",
+        "audio_segment",
+        "extensions",
+    }
+)
 
 
 class Speaker(StrEnum):
@@ -15,7 +50,7 @@ class Speaker(StrEnum):
 class AuditStatus(StrEnum):
     PENDING = "PENDING"
     COMPLIANT = "COMPLIANT"
-    VIOLATION_FOUND = "VIOLATION_FOUND"
+    NON_COMPLIANT = "NON_COMPLIANT"
     NEEDS_REVIEW = "NEEDS_REVIEW"
     INCONCLUSIVE = "INCONCLUSIVE"
 
@@ -30,6 +65,9 @@ class ViolationSeverity(StrEnum):
 class ViolationStatus(StrEnum):
     CONFIRMED = "CONFIRMED"
     NEEDS_REVIEW = "NEEDS_REVIEW"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    RESOLVED_COMPLIANT = "RESOLVED_COMPLIANT"
+    RESOLVED_NON_COMPLIANT = "RESOLVED_NON_COMPLIANT"
 
 
 class DetectionMethod(StrEnum):
@@ -48,6 +86,64 @@ class AIStatus(StrEnum):
     INCONCLUSIVE = "INCONCLUSIVE"
     FAILED = "FAILED"
     TIMEOUT = "TIMEOUT"
+
+
+class WorkflowEventType(StrEnum):
+    VERIFICATION_CHALLENGE = "VERIFICATION_CHALLENGE"
+    VERIFICATION_CONFIRMED = "VERIFICATION_CONFIRMED"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
+    VERIFICATION_EXPIRED = "VERIFICATION_EXPIRED"
+    HANDOVER_REQUESTED = "HANDOVER_REQUESTED"
+    HANDOVER_INITIATED = "HANDOVER_INITIATED"
+    HANDOVER_ACCEPTED = "HANDOVER_ACCEPTED"
+    HANDOVER_COMPLETED = "HANDOVER_COMPLETED"
+    HANDOVER_FAILED = "HANDOVER_FAILED"
+    AGENT_TRANSFER = "AGENT_TRANSFER"
+
+
+def _inspect_metadata_structure(obj: Any, depth: int = 1) -> None:
+    if depth > MAX_METADATA_DEPTH:
+        raise ValueError(f"Metadata nesting depth exceeds maximum of {MAX_METADATA_DEPTH}")
+    if isinstance(obj, dict):
+        if len(obj) > MAX_METADATA_COLLECTION_LEN:
+            raise ValueError(f"Metadata object length exceeds maximum of {MAX_METADATA_COLLECTION_LEN}")
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValueError("Metadata keys must be strings")
+            if k.strip().lower() in FORBIDDEN_UNTRUSTED_METADATA_KEYS:
+                raise ValueError(
+                    f"Untrusted transcript metadata cannot specify workflow control field '{k}'; "
+                    "use authenticated workflow-events endpoint instead."
+                )
+            _inspect_metadata_structure(v, depth + 1)
+    elif isinstance(obj, list):
+        if len(obj) > MAX_METADATA_COLLECTION_LEN:
+            raise ValueError(f"Metadata array length exceeds maximum of {MAX_METADATA_COLLECTION_LEN}")
+        for item in obj:
+            _inspect_metadata_structure(item, depth + 1)
+    elif not isinstance(obj, (str, int, float, bool, type(None))):
+        raise ValueError(f"Unsupported metadata value type: {type(obj).__name__}")
+
+
+def _validate_transcript_metadata(value: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("Metadata must be a JSON object")
+    for k in value:
+        if not isinstance(k, str):
+            raise ValueError("Metadata keys must be strings")
+        lower_k = k.strip().lower()
+        if lower_k in FORBIDDEN_UNTRUSTED_METADATA_KEYS:
+            raise ValueError(
+                f"Untrusted transcript metadata cannot specify workflow control field '{k}'; "
+                "use authenticated workflow-events endpoint instead."
+            )
+        if k not in ALLOWED_TRANSCRIPT_METADATA_KEYS:
+            raise ValueError(f"Unsupported metadata key '{k}'. Custom fields must be placed under 'extensions'.")
+    _inspect_metadata_structure(value, depth=1)
+    encoded_len = len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    if encoded_len > MAX_METADATA_BYTES:
+        raise ValueError(f"Metadata payload ({encoded_len} bytes) exceeds {MAX_METADATA_BYTES} bytes limit")
+    return value
 
 
 class TranscriptEventIn(BaseModel):
@@ -86,6 +182,11 @@ class TranscriptEventIn(BaseModel):
             return value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
 
+    @field_validator("metadata")
+    @classmethod
+    def validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_transcript_metadata(value)
+
 
 class TranscriptEventBatchIn(BaseModel):
     """Partial-success batch ingestion payload accepting heterogeneous items for per-item outcomes."""
@@ -103,6 +204,76 @@ class TranscriptEventAck(BaseModel):
     status: str
     duplicate: bool = False
     outbox_id: str | None = None
+
+
+class WorkflowEventIn(BaseModel):
+    """Authenticated workflow-engine event for verification, handover, and agent transfer transitions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    external_event_id: str = Field(..., min_length=1, max_length=128)
+    event_type: WorkflowEventType
+    actor_id: str = Field(..., min_length=1, max_length=128)
+    provenance: str = Field(..., min_length=1, max_length=128)
+    occurred_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    verification_session_id: str | None = Field(default=None, max_length=128)
+    verification_generation: int | None = Field(default=None, ge=1)
+    permitted_actions: list[str] = Field(default_factory=lambda: ["account_disclosure"], max_length=10)
+    expires_at: datetime | None = None
+    target_agent_id: str | None = Field(default=None, max_length=128)
+    details: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("external_event_id", "actor_id", "provenance")
+    @classmethod
+    def strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Workflow field cannot be blank")
+        return cleaned
+
+    @field_validator("occurred_at", "expires_at")
+    @classmethod
+    def ensure_utc_ts(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+    @field_validator("details")
+    @classmethod
+    def bound_details(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _inspect_metadata_structure(value, depth=1)
+        encoded = len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        if encoded > MAX_METADATA_BYTES:
+            raise ValueError("Workflow event details exceed size limit")
+        return value
+
+
+class WorkflowEventAck(BaseModel):
+    workflow_event_id: str
+    external_event_id: str
+    call_id: str
+    event_type: WorkflowEventType
+    verification_session_id: str | None = None
+    verification_generation: int | None = None
+    duplicate: bool = False
+
+
+class ReviewResolutionIn(BaseModel):
+    """Explicit auditable reviewer resolution for NEEDS_REVIEW / INCONCLUSIVE findings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: ViolationStatus
+    rationale: str = Field(..., min_length=3, max_length=1000)
+
+    @field_validator("outcome")
+    @classmethod
+    def validate_resolution_outcome(cls, value: ViolationStatus) -> ViolationStatus:
+        if value not in (ViolationStatus.RESOLVED_COMPLIANT, ViolationStatus.RESOLVED_NON_COMPLIANT):
+            raise ValueError("Resolution outcome must be RESOLVED_COMPLIANT or RESOLVED_NON_COMPLIANT")
+        return value
 
 
 class BatchItemResult(BaseModel):
@@ -174,6 +345,8 @@ class AuditRunOut(BaseModel):
     ai_status: AIStatus
     ai_model: str | None = None
     ai_prompt_version: str | None = None
+    ai_guard_status: str | None = None
+    ai_context_truncated: bool = False
     final_status: AuditStatus
     latency_ms: float | None = None
     started_at: datetime

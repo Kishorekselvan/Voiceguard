@@ -6,8 +6,8 @@ from fastapi import FastAPI
 
 from voiceguard import __version__
 from voiceguard.api.routes import router
-from voiceguard.config import Settings, get_settings
-from voiceguard.database.session import create_db_engine, create_session_factory, run_migrations
+from voiceguard.config import Settings, get_settings, validate_runtime_config
+from voiceguard.database.session import create_db_engine, create_session_factory, init_db, run_migrations
 from voiceguard.observability.logging import configure_logging, get_logger
 from voiceguard.observability.redis_cache import RedisCacheClient
 from voiceguard.policies.registry import load_policy_bundle, sync_policies_to_db
@@ -22,8 +22,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         configure_logging(settings.log_level)
-        run_migrations(settings.database_url)
+        validate_runtime_config(settings)
         engine = create_db_engine(settings)
+        if ":memory:" in settings.database_url:
+            init_db(engine)
+        else:
+            run_migrations(settings.database_url)
         session_factory = create_session_factory(engine)
         bundle = load_policy_bundle(settings.policy_file_path)
         with session_factory() as session:

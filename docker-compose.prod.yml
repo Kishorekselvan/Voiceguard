@@ -1,0 +1,32 @@
+# Production overlay enforcing required secrets, Redis rate limiting, and zero dev defaults.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile redis up -d
+
+services:
+  postgres:
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
+
+  api:
+    environment:
+      APP_ENV: production
+      AUTH_ENABLED: "true"
+      API_INGEST_TOKEN: ${API_INGEST_TOKEN:?API_INGEST_TOKEN must be set in production}
+      API_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:?API_REVIEWER_TOKEN must be set in production}
+      API_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:?API_WORKFLOW_TOKEN must be set in production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      REDIS_ENABLED: "true"
+      REDIS_REQUIRED: "true"
+      RATE_LIMIT_FAIL_CLOSED: "true"
+      REDIS_URL: redis://redis:6379/0
+
+  outbox:
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+
+  worker:
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
