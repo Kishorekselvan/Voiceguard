@@ -1,5 +1,6 @@
-"""Automated benchmark orchestration capturing API, Kafka, and PostgreSQL metrics."""
+"""Automated benchmark orchestration separating audited outcomes from DLQ/failures and sanitizing reports."""
 
+import argparse
 import csv
 import json
 import os
@@ -11,18 +12,31 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import psutil
 import psycopg
 
-API_URL = os.getenv("VOICEGUARD_API_URL", "http://localhost:8000").rstrip("/")
+API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 DB_DSN = os.getenv(
     "VOICEGUARD_BENCH_DB_URL",
-    "postgresql://voiceguard:voiceguard@localhost:5432/voiceguard",
+    "postgresql://voiceguard:voiceguard@127.0.0.1:5432/voiceguard",
 )
+REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 REPORT_DIR = Path("benchmarks/reports")
 
+PROFILES: dict[str, list[tuple[int, int, str, str]]] = {
+    "smoke": [(10, 5, "15s", "stage1_smoke")],
+    "sustained": [(30, 15, "25s", "stage2_sustained")],
+    "burst": [(60, 30, "20s", "stage3_burst")],
+    "all": [
+        (10, 5, "15s", "stage1_smoke"),
+        (30, 15, "25s", "stage2_sustained"),
+        (60, 30, "20s", "stage3_burst"),
+    ],
+}
 
-def _query_db_latency_stats(since_ts: datetime) -> dict[str, float]:
-    """Measure PostgreSQL write probe latency and end-to-end audit latencies from audit_runs."""
+
+def _query_db_stage_stats(since_ts: datetime) -> dict[str, object]:
+    """Measure PostgreSQL latency, E2E P50/P95/P99 latencies, outcome breakdown, and duplicate findings."""
     with psycopg.connect(DB_DSN) as conn:
         with conn.cursor() as cur:
             t0 = time.perf_counter()
@@ -41,6 +55,9 @@ def _query_db_latency_stats(since_ts: datetime) -> dict[str, float]:
                     ), 0),
                     COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (
                         ORDER BY EXTRACT(EPOCH FROM (ar.completed_at - te.received_at)) * 1000.0
+                    ), 0),
+                    COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (
+                        ORDER BY EXTRACT(EPOCH FROM (ar.completed_at - te.received_at)) * 1000.0
                     ), 0)
                 FROM audit_runs ar
                 JOIN transcript_events te ON te.event_id = ar.event_id
@@ -49,12 +66,44 @@ def _query_db_latency_stats(since_ts: datetime) -> dict[str, float]:
                 (since_ts,),
             )
             row = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT final_status, COUNT(*)
+                FROM audit_runs
+                WHERE completed_at >= %s
+                GROUP BY final_status
+                """,
+                (since_ts,),
+            )
+            outcome_counts = {str(k): int(v) for k, v in cur.fetchall()}
+
+            cur.execute(
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT call_id, event_id, policy_id, rule_id, start_offset, end_offset
+                    FROM violations
+                    GROUP BY call_id, event_id, policy_id, rule_id, start_offset, end_offset
+                    HAVING COUNT(*) > 1
+                ) dup
+                """
+            )
+            duplicate_findings = int(cur.fetchone()[0])
+
             return {
                 "pg_probe_ms": pg_probe_ms,
                 "audit_worker_p50_ms": round(float(row[1]), 2),
                 "audit_worker_p95_ms": round(float(row[2]), 2),
                 "e2e_audit_p50_ms": round(float(row[3]), 2),
                 "e2e_audit_p95_ms": round(float(row[4]), 2),
+                "e2e_audit_p99_ms": round(float(row[5]), 2),
+                "outcome_breakdown": {
+                    "confirmed_violation": outcome_counts.get("VIOLATION_FOUND", 0),
+                    "compliant": outcome_counts.get("COMPLIANT", 0),
+                    "needs_review": outcome_counts.get("NEEDS_REVIEW", 0),
+                    "inconclusive": outcome_counts.get("INCONCLUSIVE", 0),
+                },
+                "duplicate_findings": duplicate_findings,
             }
 
 
@@ -93,8 +142,9 @@ def run_benchmark_stage(
     """Run headless Locust stage and collect PostgreSQL + Kafka + Locust latency/throughput metrics."""
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     csv_prefix = REPORT_DIR / prefix
+    headers = {"Authorization": f"Bearer {REVIEWER_TOKEN}"} if REVIEWER_TOKEN else {}
 
-    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False) as client:
+    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=headers) as client:
         before_metrics = client.get("/api/v1/metrics").json()
 
     env = os.environ.copy()
@@ -103,6 +153,8 @@ def run_benchmark_stage(
 
     stage_start_utc = datetime.now(UTC)
     t_start = time.perf_counter()
+    psutil.cpu_percent(interval=None)
+
     cmd = [
         sys.executable,
         "-m",
@@ -124,13 +176,19 @@ def run_benchmark_stage(
     ]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
     duration_s = time.perf_counter() - t_start
+    host_cpu_pct = round(psutil.cpu_percent(interval=0.1), 1)
+    host_mem = psutil.virtual_memory()
 
     drain_deadline = time.time() + 20.0
     after_metrics: dict[str, object] = {}
-    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False) as client:
+    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=headers) as client:
         while time.time() < drain_deadline:
             after_metrics = client.get("/api/v1/metrics").json()
-            if after_metrics["events_pending"] == 0 and after_metrics["outbox_pending"] == 0:
+            if (
+                after_metrics["events_pending"] == 0
+                and after_metrics["outbox_pending"] == 0
+                and after_metrics.get("outbox_retry_pending", 0) == 0
+            ):
                 break
             time.sleep(0.5)
 
@@ -149,58 +207,124 @@ def run_benchmark_stage(
                 elif name == "/api/v1/events":
                     ingest_row = row
 
-    delta_events = int(after_metrics.get("total_events", 0)) - int(before_metrics.get("total_events", 0))
-    delta_processed = int(after_metrics.get("events_processed", 0)) - int(
-        before_metrics.get("events_processed", 0)
-    )
+    delta_unique_events = int(after_metrics.get("total_events", 0)) - int(before_metrics.get("total_events", 0))
+    delta_audited = int(after_metrics.get("events_processed", 0)) - int(before_metrics.get("events_processed", 0))
     delta_dlq = int(after_metrics.get("events_dlq", 0)) - int(before_metrics.get("events_dlq", 0))
+    delta_outbox_failed = int(after_metrics.get("outbox_failed", 0)) - int(before_metrics.get("outbox_failed", 0))
+    delta_retry_pending = int(after_metrics.get("outbox_retry_pending", 0)) - int(
+        before_metrics.get("outbox_retry_pending", 0)
+    )
     delta_failures = int(after_metrics.get("processing_failures", 0)) - int(
         before_metrics.get("processing_failures", 0)
     )
-    terminal_pct = round(((delta_processed + delta_dlq) / delta_events) * 100.0, 2) if delta_events > 0 else 100.0
 
-    db_stats = _query_db_latency_stats(stage_start_utc)
+    # DLQ events are explicitly excluded from successfully audited events!
+    successfully_audited_pct = (
+        round((delta_audited / delta_unique_events) * 100.0, 2) if delta_unique_events > 0 else 100.0
+    )
+
+    db_stats = _query_db_stage_stats(stage_start_utc)
     kafka_lag_after_drain = _query_kafka_consumer_lag()
+
     total_reqs = int(agg_row.get("Request Count", 0) or 0)
-    total_fails = int(agg_row.get("Failure Count", 0) or 0)
+    total_http_fails = int(agg_row.get("Failure Count", 0) or 0)
+    ingest_reqs = int(ingest_row.get("Request Count", 0) or 0)
+    dup_reqs = int(dup_row.get("Request Count", 0) or 0)
+    total_submitted_events = ingest_reqs + dup_reqs
+
+    sanitized_cmd = (
+        f"python -m locust -f benchmarks/locustfile.py --headless "
+        f"-u {users} -r {spawn_rate} -t {run_time} --host {API_URL} --only-summary"
+    )
 
     return {
         "stage": prefix,
-        "command": " ".join(cmd),
+        "command": sanitized_cmd,
         "users": users,
         "spawn_rate": spawn_rate,
         "run_time": run_time,
         "wall_duration_s": round(duration_s, 2),
         "locust_exit_code": proc.returncode,
         "locust_requests": total_reqs,
-        "locust_failures": total_fails,
-        "http_failure_rate_pct": round((total_fails / max(total_reqs, 1)) * 100.0, 3),
+        "rejected_or_http_failed_requests": total_http_fails,
+        "http_failure_rate_pct": round((total_http_fails / max(total_reqs, 1)) * 100.0, 3),
+        "total_submitted_events": total_submitted_events,
+        "accepted_events": ingest_reqs,
+        "duplicate_deliveries": dup_reqs,
+        "unique_persisted_events": delta_unique_events,
+        "successfully_audited_events": delta_audited,
+        "retry_pending_events": delta_retry_pending,
+        "dead_lettered_events": delta_dlq,
+        "outbox_failed_events": delta_outbox_failed,
+        "processing_retries_or_failures": delta_failures,
+        "successfully_audited_pct": successfully_audited_pct,
         "api_rps": round(float(agg_row.get("Requests/s", 0.0) or 0.0), 2),
         "api_p50_ms": float(agg_row.get("50%", 0.0) or 0.0),
         "api_p95_ms": float(agg_row.get("95%", 0.0) or 0.0),
         "api_p99_ms": float(agg_row.get("99%", 0.0) or 0.0),
         "ingest_write_p50_ms": float(ingest_row.get("50%", 0.0) or 0.0),
         "ingest_write_p95_ms": float(ingest_row.get("95%", 0.0) or 0.0),
-        "duplicate_requests_suppressed": int(dup_row.get("Request Count", 0) or 0),
-        "new_unique_events_persisted": delta_events,
-        "events_processed": delta_processed,
-        "events_dlq": delta_dlq,
-        "processing_retries_or_failures": delta_failures,
-        "terminal_completion_pct": terminal_pct,
-        "effective_events_per_sec": round(delta_processed / max(duration_s, 0.01), 2),
+        "effective_events_per_sec": round(delta_audited / max(duration_s, 0.01), 2),
         "kafka_consumer_lag_after_drain": kafka_lag_after_drain,
+        "host_cpu_percent": host_cpu_pct,
+        "host_ram_used_mb": round(host_mem.used / (1024 * 1024), 1),
         **db_stats,
     }
 
 
-def main() -> None:
-    stages = [
-        (10, 5, "15s", "stage1_small"),
-        (30, 15, "20s", "stage2_medium"),
-        (60, 30, "20s", "stage3_burst"),
+def write_markdown_report(report: dict[str, object], md_path: Path) -> None:
+    """Render readable Markdown benchmark summary without machine-identifying paths."""
+    stages = report["stages"]
+    machine = report["machine"]
+    lines = [
+        "# VoiceGuard Benchmark Report",
+        "",
+        f"- **Timestamp (UTC)**: `{report['timestamp_utc']}`",
+        (
+            f"- **OS / Python / CPUs**: `{machine['os']}` | Python `{machine['python']}` | "
+            f"`{machine['cpu_count_logical']}` logical CPUs"
+        ),
+        (
+            "- **Modelled Targets (Not Measured Yubi Traffic)**: "
+            "~116 events/s steady state (100,000 calls/day), ~1,160 events/s 10x burst"
+        ),
+        "",
+        (
+            "| Stage | Users | API RPS | HTTP Fail % | API P50/P95/P99 (ms) | Unique Events | "
+            "Audited (excl. DLQ) | DLQ | E2E P50/P95/P99 (ms) | Eff. ev/s | Lag |"
+        ),
+        "|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|",
     ]
+    for st in stages:  # type: ignore[attr-defined]
+        audited_str = f"{st['successfully_audited_events']} ({st['successfully_audited_pct']}%)"
+        lines.append(
+            f"| `{st['stage']}` | {st['users']} | {st['api_rps']} | {st['http_failure_rate_pct']}% | "
+            f"{st['api_p50_ms']} / {st['api_p95_ms']} / {st['api_p99_ms']} | {st['unique_persisted_events']} | "
+            f"{audited_str} | {st['dead_lettered_events']} | "
+            f"{st['e2e_audit_p50_ms']} / {st['e2e_audit_p95_ms']} / {st['e2e_audit_p99_ms']} | "
+            f"{st['effective_events_per_sec']} | {st['kafka_consumer_lag_after_drain']} |"
+        )
+    lines.append("")
+    lines.append("## Outcome Breakdown by Stage")
+    lines.append("")
+    lines.append("| Stage | Confirmed Violations | Compliant | Needs Review | Inconclusive | Duplicate Findings |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for st in stages:  # type: ignore[attr-defined]
+        ob = st["outcome_breakdown"]
+        lines.append(
+            f"| `{st['stage']}` | {ob['confirmed_violation']} | {ob['compliant']} | "
+            f"{ob['needs_review']} | {ob['inconclusive']} | {st['duplicate_findings']} |"
+        )
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run VoiceGuard Locust benchmark profiles")
+    parser.add_argument("--profile", choices=sorted(PROFILES.keys()), default="all")
+    args = parser.parse_args()
+
     results = []
-    for users, spawn_rate, run_time, prefix in stages:
+    for users, spawn_rate, run_time, prefix in PROFILES[args.profile]:
         print(f"Running benchmark {prefix}: users={users}, spawn={spawn_rate}, duration={run_time}...")
         res = run_benchmark_stage(users, spawn_rate, run_time, prefix)
         results.append(res)
@@ -209,16 +333,24 @@ def main() -> None:
     report = {
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "api_url": API_URL,
+        "modelled_assumptions": {
+            "daily_calls_assumed": 100000,
+            "steady_state_events_per_sec": 116,
+            "burst_10x_events_per_sec": 1160,
+            "note": "Illustrative workload assumptions only, not measured Yubi traffic.",
+        },
         "machine": {
-            "platform": platform.platform(),
+            "os": f"{platform.system()} {platform.release()}",
             "python": platform.python_version(),
             "cpu_count_logical": os.cpu_count(),
         },
         "stages": results,
     }
-    out_path = REPORT_DIR / "latest_benchmark.json"
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"Saved benchmark report to {out_path}")
+    json_path = REPORT_DIR / "latest_benchmark.json"
+    md_path = REPORT_DIR / "latest_benchmark.md"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    write_markdown_report(report, md_path)
+    print(f"Saved sanitized benchmark reports to {json_path} and {md_path}")
 
 
 if __name__ == "__main__":

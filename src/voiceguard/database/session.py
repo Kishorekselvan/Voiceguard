@@ -1,7 +1,10 @@
-"""Database engine, session factory, and schema initialization."""
+"""Database engine, session factory, and Alembic migration runner."""
 
 from collections.abc import Generator
+from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -34,8 +37,37 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
+def run_migrations(database_url: str | None = None, alembic_ini_path: str | Path = "alembic.ini") -> None:
+    """Run Alembic migrations to head as the authoritative schema initialization mechanism."""
+    url = database_url or get_settings().database_url
+    if ":memory:" in url:
+        engine = create_engine(url, connect_args={"check_same_thread": False}, future=True)
+        Base.metadata.create_all(bind=engine)
+        engine.dispose()
+        return
+
+    ini_path = Path(alembic_ini_path)
+    if not ini_path.exists():
+        ini_path = Path(__file__).resolve().parents[3] / "alembic.ini"
+    alembic_cfg = Config(str(ini_path))
+    alembic_cfg.set_main_option("sqlalchemy.url", url)
+    if url.startswith("postgresql"):
+        lock_engine = create_engine(url, future=True)
+        try:
+            with lock_engine.connect() as conn:
+                conn.execute(text("SELECT pg_advisory_lock(847291)"))
+                try:
+                    command.upgrade(alembic_cfg, "head")
+                finally:
+                    conn.execute(text("SELECT pg_advisory_unlock(847291)"))
+        finally:
+            lock_engine.dispose()
+    else:
+        command.upgrade(alembic_cfg, "head")
+
+
 def init_db(engine: Engine) -> None:
-    """Create all tables idempotently."""
+    """Create tables directly on an existing engine (used primarily for in-memory SQLite tests)."""
     Base.metadata.create_all(bind=engine)
 
 

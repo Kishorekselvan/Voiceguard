@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -91,23 +92,100 @@ def ingest_transcript_event(
         )
     ).scalar_one_or_none()
     if seq_existing is not None:
+        if seq_existing.event_id == event.event_id:
+            if seq_existing.payload_hash != payload_hash:
+                raise DuplicateConflictError(
+                    f"Conflicting payload received for existing event_id '{event.event_id}'"
+                )
+            existing_outbox = session.execute(
+                select(OutboxEvent).where(OutboxEvent.event_id == event.event_id)
+            ).scalar_one_or_none()
+            return IngestResult(
+                ack=TranscriptEventAck(
+                    event_id=seq_existing.event_id,
+                    call_id=seq_existing.call_id,
+                    sequence_number=seq_existing.sequence_number,
+                    status=seq_existing.processing_status,
+                    duplicate=True,
+                    outbox_id=existing_outbox.outbox_id if existing_outbox else None,
+                ),
+                created=False,
+            )
         raise DuplicateConflictError(
             f"Sequence number {event.sequence_number} already exists for call '{event.call_id}' "
             f"(existing event_id='{seq_existing.event_id}')"
         )
 
     try:
-        call = session.get(Call, event.call_id)
-        if call is None:
-            call = Call(
-                call_id=event.call_id,
-                agent_id=event.agent_id,
-                status="PENDING",
-                last_processed_sequence=0,
-                metadata_json=event.metadata,
+        is_postgres = session.bind is not None and session.bind.dialect.name == "postgresql"
+        if is_postgres:
+            # Serialize first-time Call creation + TranscriptEvent insertion per call_id
+            # so concurrent identical deliveries never race on calls_pkey -> false 409.
+            session.execute(
+                pg_insert(Call)
+                .values(
+                    call_id=event.call_id,
+                    agent_id=event.agent_id,
+                    status="PENDING",
+                    last_processed_sequence=0,
+                    metadata_json=event.metadata,
+                )
+                .on_conflict_do_nothing(index_elements=["call_id"])
             )
-            session.add(call)
-            session.flush()
+            call = session.execute(
+                select(Call).where(Call.call_id == event.call_id).with_for_update()
+            ).scalar_one()
+
+            # Re-check idempotency and sequence uniqueness inside the Call row lock
+            locked_existing = session.execute(
+                select(TranscriptEvent).where(TranscriptEvent.event_id == event.event_id)
+            ).scalar_one_or_none()
+            if locked_existing is not None:
+                if locked_existing.payload_hash != payload_hash:
+                    session.rollback()
+                    raise DuplicateConflictError(
+                        f"Conflicting payload received for existing event_id '{event.event_id}'"
+                    )
+                existing_outbox = session.execute(
+                    select(OutboxEvent).where(OutboxEvent.event_id == event.event_id)
+                ).scalar_one_or_none()
+                session.rollback()
+                return IngestResult(
+                    ack=TranscriptEventAck(
+                        event_id=locked_existing.event_id,
+                        call_id=locked_existing.call_id,
+                        sequence_number=locked_existing.sequence_number,
+                        status=locked_existing.processing_status,
+                        duplicate=True,
+                        outbox_id=existing_outbox.outbox_id if existing_outbox else None,
+                    ),
+                    created=False,
+                )
+
+            locked_seq = session.execute(
+                select(TranscriptEvent).where(
+                    TranscriptEvent.call_id == event.call_id,
+                    TranscriptEvent.sequence_number == event.sequence_number,
+                )
+            ).scalar_one_or_none()
+            if locked_seq is not None:
+                session.rollback()
+                raise DuplicateConflictError(
+                    f"Sequence number {event.sequence_number} already exists for call '{event.call_id}' "
+                    f"(existing event_id='{locked_seq.event_id}')"
+                )
+        else:
+            call = session.get(Call, event.call_id)
+            if call is None:
+                call = Call(
+                    call_id=event.call_id,
+                    agent_id=event.agent_id,
+                    status="PENDING",
+                    last_processed_sequence=0,
+                    metadata_json=event.metadata,
+                )
+                session.add(call)
+                session.flush()
 
         db_event = TranscriptEvent(
             event_id=event.event_id,

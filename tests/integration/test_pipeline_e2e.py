@@ -7,7 +7,8 @@ from uuid import uuid4
 import httpx
 import pytest
 
-API_URL = os.getenv("VOICEGUARD_API_URL", "http://localhost:8000")
+API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000")
+REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
 
 @pytest.mark.integration
@@ -23,7 +24,7 @@ def test_live_pipeline_end_to_end_via_api_kafka_postgres() -> None:
             "sequence_number": 1,
             "speaker": "agent",
             "text": "Please verify your date of birth first.",
-            "metadata": {"source": "integration-test"},
+            "metadata": {"source": "integration-test", "verification_status": "VERIFICATION_CONFIRMED"},
         },
         {
             "event_id": f"{call_id}-e2",
@@ -37,7 +38,8 @@ def test_live_pipeline_end_to_end_via_api_kafka_postgres() -> None:
         },
     ]
 
-    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False) as client:
+    headers = {"Authorization": f"Bearer {REVIEWER_TOKEN}"}
+    with httpx.Client(base_url=API_URL, timeout=10.0, trust_env=False, headers=headers) as client:
         ready = client.get("/ready")
         assert ready.status_code == 200
 
@@ -45,7 +47,6 @@ def test_live_pipeline_end_to_end_via_api_kafka_postgres() -> None:
             resp = client.post("/api/v1/events", json=ev)
             assert resp.status_code == 202
 
-        # Wait for outbox publisher + Kafka worker to complete both events
         deadline = time.time() + 20.0
         audit_data = None
         while time.time() < deadline:

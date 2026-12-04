@@ -31,3 +31,7 @@ def test_json_formatter_redacts_transcript_fields() -> None:
     formatted = json.loads(formatter.format(record))
     assert formatted["context"]["text"] == "[REDACTED_TRANSCRIPT]"
     assert sanitize_log_payload({"transcript": "secret"})["transcript"] == "[REDACTED_TRANSCRIPT]"
+    assert sanitize_log_payload({"authorization": "Bearer abc", "x-api-key": "k"}) == {
+        "authorization": "[REDACTED_TRANSCRIPT]",
+        "x-api-key": "[REDACTED_TRANSCRIPT]",
+    }

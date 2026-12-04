@@ -2,31 +2,31 @@
 
 ## Phase 0: Environment Inspection
 - **OS**: Windows 11, Intel Core i7-1360P (16 logical CPUs), 16 GB RAM.
-- **Python**: Python 3.14.10 (`C:\Users\kisho\AppData\Local\Programs\Python\Python314\python.exe`). Replaced initial Store Python 3.13 `.venv` with clean Python 3.14.10 `.venv`.
+- **Python**: Python 3.14.10 in project-local `.venv`.
 - **Docker**: Docker Engine 29.10.1, Docker Compose v5.8.1 (Linux containers, ~2 GB VM RAM).
-- **Ollama**: Installed locally (`0.40.20`); no new model weights pulled automatically.
+- **Ollama**: Installed locally (`0.40.20`); no new model weights downloaded automatically.
 
-## Phase 1: Foundation
-- Implemented `src/voiceguard/config.py`, `schemas/events.py`, `observability/logging.py` (with transcript/PII redaction), `database/models.py`, `database/session.py`, and Alembic initial migration (`migrations/versions/0001_initial_schema.py`).
-- Implemented YAML Policy Registry (`policies/policies.yaml`, `policies/POLICY_CATALOG.md`, `src/voiceguard/policies/registry.py`) with 7 prototype policies (`approved_by_yubi: false`).
-- Implemented FastAPI ingestion & query endpoints (`src/voiceguard/api/routes.py`, `src/voiceguard/main.py`) and atomic transactional intake (`src/voiceguard/ingestion/service.py`).
+## Phases 1–6: Initial Prototype (`main` @ `46d5356`)
+- Implemented FastAPI ingestion/query API, PostgreSQL ORM + transactional outbox, Apache Kafka 3.9 KRaft broker, deterministic rule engine (`P01`–`P07`), optional Ollama evaluator, optional Redis cache/rate-limiter, dataset adapter interfaces, unit/invariant/integration tests, and Locust benchmark harness.
 
-## Phase 2: Deterministic Rule Engine
-- Implemented `src/voiceguard/detection/engine.py` supporting speaker filtering, exact `[start_offset:end_offset]` spans, safe warnings, negations, attributed quotes, hypotheticals, multi-chunk boundary detection, and conversation-level context (`P03`, `P07`).
-- Added positive, negative, and adversarial tests (`tests/unit/test_rule_engine.py`).
-
-## Phase 3: Kafka KRaft & Transactional Outbox
-- Configured single-broker KRaft Kafka in `docker-compose.yml` (`apache/kafka:3.9.0`, topics: `voiceguard.call-events`, `voiceguard.audit-results`, `voiceguard.call-events-retry`, `voiceguard.call-events-dlq`).
-- Implemented `kafka_client.py` (with batch flush `publish_many` and `InMemoryBroker`), `outbox_publisher.py`, and manual-commit `worker.py` with per-call locking, sequence ordering, bounded retries, and DLQ routing.
-
-## Phase 4: Optional AI & Dataset Adapters
-- Implemented `src/voiceguard/llm/ollama_client.py` and `src/voiceguard/evaluation/evaluator.py` enforcing strict Pydantic JSON validation, prompt-injection sanitization, timeout/failure safety, and critical-finding non-override.
-- Implemented `ICFD-31k`, `INSURE-Dial`, and `Nemotron Content Safety Audio` adapter interfaces (`datasets/adapters/`).
-
-## Phase 5: Validation & Benchmarking
-- Implemented and passed all 35 unit + invariant tests (`pytest -m "not integration" -v`).
-- Verified live Docker integration test (`pytest -m integration -v`) and `--profile redis` graceful caching.
-- Executed 3-stage Locust load tests (`scripts/run_benchmark.py`); saved report to `benchmarks/reports/latest_benchmark.json` (0.0% failures, 76.30 peak RPS, 100% terminal completion).
-
-## Phase 6: Finalization
-- Completed `README.md`, `SUBMISSION.md` (<= 800 words), `AI_ASSISTANCE_AUDIT_LOG.md`, and final verification.
+## Remediation & Hardening (`fix/voiceguard-correctness`)
+1. **Detection & Policy Correctness (`FIX-01`, `FIX-02`, `FIX-03`, `FIX-04`, `FIX-08`, `FIX-13`)**:
+   - Replaced keyword-based P03 verification checks with explicit `VerificationState` state machine scoped to `call_id` + `verification_session_id` (`engine.py`, `policies.yaml` v1.1.0).
+   - Scoped `_is_safe_context` strictly to the matched sentence/sub-clause (`but`/`however`/`yet`) and separated safe attributed quotes from unframed `NEEDS_REVIEW` quotes.
+   - Added sequence-aware `EscalationState` state machine (`P07` v1.1.0) resetting cleanly on new customer escalation requests.
+   - Implemented Luhn mod-10 card validation + card-context verification + non-card identifier exclusion (`P01` v1.1.0).
+   - Added `validate_llm_result()` enforcing active `policy_id` membership, verbatim transcript `evidence_quote`, and non-promotion of `NEEDS_REVIEW` (`evaluator.py`, `ollama_client.py`).
+   - Enforced strict policy version immutability (`PolicyImmutabilityError`) and DB snapshot reconstruction without fallback (`MissingPolicySnapshotError` -> `INCONCLUSIVE`) in `registry.py`.
+2. **Messaging, Concurrency & Ingestion Hardening (`FIX-05`, `FIX-06`, `FIX-07`)**:
+   - Added outbox `PUBLISHING` leases (`locked_at`, `locked_by`), `RETRY_PENDING`/`RECOVERABLE_FAILURE` lifecycle, stale lease reclamation, and `--recover` / `/api/v1/admin/outbox/recover` recovery.
+   - Hardened `ConfluentKafkaConsumer` + `worker.py` against malformed JSON, missing `event_id`, `SQLAlchemyError` (no offset commit before DB commit), and DLQ publish failures (`DLQ_PERSISTED_ONLY` + `ProcessingFailure`).
+   - Converted `POST /api/v1/events/batch` to true per-item partial-success semantics (`BatchIngestionResponse`).
+   - Fixed PostgreSQL concurrent duplicate ingestion TOCTOU race in `ingestion/service.py` via `pg_insert(Call).on_conflict_do_nothing`, `SELECT ... FOR UPDATE`, and `seq_existing.event_id` comparison.
+3. **Security, Migrations, Integration, Demo & Benchmarks (`FIX-09`, `FIX-10`, `FIX-11`, `FIX-12`, `FIX-14`)**:
+   - Added role-based constant-time token auth (`auth.py`), secret/auth-header log redaction (`logging.py`), localhost-only port bindings, and `restart: unless-stopped` (`docker-compose.yml`).
+   - Replaced dynamic `Base.metadata.create_all` in `0001_initial_schema.py` with explicit DDL, added `0002_outbox_lease.py`, PostgreSQL advisory lock in `run_migrations()`, and fixed `alembic.ini` / `migrations/env.py`.
+   - Fixed Windows dual-stack `localhost` (`::1` -> `127.0.0.1`) IPv6 fallback stalls in host scripts and Kafka external advertised listener.
+   - Added `validate_demo_results()` in `scripts/run_demo.py`, real PostgreSQL+Kafka integration tests (`tests/integration/test_postgres_kafka_invariants.py`), and separated audited vs. DLQ/failure metrics + sanitized reports (`scripts/run_benchmark.py`).
+4. **Verification & Documentation**:
+   - Verified `ruff check`, all unit/invariant tests, `AI_ENABLED=false` suite, real PostgreSQL+Kafka integration suite, assertion-validated Docker demo, and 3-stage Locust benchmark.
+   - Updated `README.md`, `SUBMISSION.md`, `policies/POLICY_CATALOG.md`, `AI_ASSISTANCE_AUDIT_LOG.md`, and created `REMEDIATION_REPORT.md`.

@@ -38,6 +38,7 @@ def _ev(
     seq: int,
     speaker: Speaker,
     text: str,
+    metadata: dict | None = None,
 ) -> TranscriptEventIn:
     return TranscriptEventIn(
         event_id=event_id,
@@ -47,7 +48,7 @@ def _ev(
         sequence_number=seq,
         speaker=speaker,
         text=text,
-        metadata={},
+        metadata=metadata or {},
     )
 
 
@@ -114,7 +115,14 @@ def test_invariant_5_sequence_ordering_preserved_across_retries(
 ) -> None:
     """Invariant 5: seq=2 arriving before seq=1 is deferred to retry until seq=1 completes."""
     broker = InMemoryBroker(subscribe_topics=[settings.kafka_topic_call_events, settings.kafka_topic_retry])
-    e1 = _ev("inv5-e1", "inv-call-5", 1, Speaker.AGENT, "Please verify your date of birth first.")
+    e1 = _ev(
+        "inv5-e1",
+        "inv-call-5",
+        1,
+        Speaker.AGENT,
+        "Please verify your date of birth first.",
+        metadata={"verification_status": "VERIFICATION_CONFIRMED"},
+    )
     e2 = _ev("inv5-e2", "inv-call-5", 2, Speaker.AGENT, "Your loan amount is 50000.")
 
     with session_factory() as session:
@@ -265,7 +273,7 @@ def test_invariant_11_outbox_recovery_after_kafka_outage(
             session.commit()
 
         ob_failed = session.execute(select(OutboxEvent).where(OutboxEvent.event_id == "inv11-e1")).scalar_one()
-        assert ob_failed.status == "FAILED"
+        assert ob_failed.status == "RECOVERABLE_FAILURE"
 
         # Kafka recovers; requeue failed outbox records and republish
         broker.fail_next_publishes = 0

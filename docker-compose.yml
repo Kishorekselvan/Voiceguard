@@ -2,12 +2,13 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: voiceguard-postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-voiceguard}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-voiceguard}
       POSTGRES_DB: ${POSTGRES_DB:-voiceguard}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -19,13 +20,15 @@ services:
   kafka:
     image: apache/kafka:3.9.0
     container_name: voiceguard-kafka
+    restart: unless-stopped
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
+      # Local prototype uses plaintext single-broker KRaft (not production TLS/SASL HA)
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: INTERNAL://:19092,EXTERNAL://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://localhost:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://127.0.0.1:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -49,28 +52,45 @@ services:
   redis:
     image: redis:7-alpine
     container_name: voiceguard-redis
+    restart: unless-stopped
     profiles: ["redis"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
 
+  migrate:
+    build: .
+    container_name: voiceguard-migrate
+    profiles: ["migrate"]
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
+    restart: "no"
+
   api:
     build: .
     container_name: voiceguard-api
+    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://voiceguard:voiceguard@postgres:5432/voiceguard
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       POLICY_FILE_PATH: policies/policies.yaml
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      API_INGEST_TOKEN: ${API_INGEST_TOKEN:-dev-ingest-token}
+      API_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       AI_ENABLED: ${AI_ENABLED:-false}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
@@ -79,7 +99,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8000/ready >/dev/null"]
       interval: 5s
@@ -89,16 +109,15 @@ services:
   outbox:
     build: .
     container_name: voiceguard-outbox
+    restart: unless-stopped
     command: ["python", "-m", "voiceguard.messaging.outbox_publisher"]
     depends_on:
-      postgres:
-        condition: service_healthy
       kafka:
         condition: service_healthy
       api:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://voiceguard:voiceguard@postgres:5432/voiceguard
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       OUTBOX_POLL_INTERVAL_SECONDS: "0.25"
@@ -106,16 +125,15 @@ services:
   worker:
     build: .
     container_name: voiceguard-worker
+    restart: unless-stopped
     command: ["python", "-m", "voiceguard.messaging.worker"]
     depends_on:
-      postgres:
-        condition: service_healthy
       kafka:
         condition: service_healthy
       api:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://voiceguard:voiceguard@postgres:5432/voiceguard
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       POLICY_FILE_PATH: policies/policies.yaml
@@ -138,6 +156,7 @@ services:
         condition: service_started
     environment:
       VOICEGUARD_API_URL: http://api:8000
+      VOICEGUARD_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       DEMO_SAMPLES_PATH: data/samples/synthetic_conversations.json
     restart: "no"
 

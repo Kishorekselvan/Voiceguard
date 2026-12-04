@@ -1,18 +1,23 @@
-"""FastAPI route definitions for VoiceGuard ingestion, audit inspection, policies, and metrics."""
+"""FastAPI route definitions with auth protection, partial-success batching, and audit queries."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from voiceguard.api.auth import require_ingest_auth, require_reviewer_auth
 from voiceguard.database.models import AuditRun, Call, TranscriptEvent, Violation
 from voiceguard.database.session import check_db_health
 from voiceguard.ingestion.service import DuplicateConflictError, ingest_transcript_event
+from voiceguard.messaging.outbox_publisher import recover_outbox_events
 from voiceguard.observability.metrics import collect_metrics
 from voiceguard.schemas.events import (
     AIStatus,
     AuditRunOut,
     AuditStatus,
     BatchIngestionResponse,
+    BatchItemResult,
     CallAuditDetailOut,
     CallSummaryOut,
     DetectionMethod,
@@ -82,6 +87,7 @@ def ready(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
         "policy_count": len(bundle.policies),
         "kafka_enabled": settings.kafka_enabled,
         "ai_enabled": settings.ai_enabled,
+        "auth_enabled": settings.auth_enabled,
         "redis_connected": redis_cache.ping() if redis_cache else False,
     }
 
@@ -96,6 +102,7 @@ def ingest_event(
     payload: TranscriptEventIn,
     request: Request,
     db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
 ) -> TranscriptEventAck:
     _enforce_rate_limit(request)
     settings = request.app.state.settings
@@ -116,25 +123,90 @@ def ingest_events_batch(
     batch: TranscriptEventBatchIn,
     request: Request,
     db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
 ) -> BatchIngestionResponse:
+    """Partial-success batch ingestion: each item is validated and committed independently."""
     _enforce_rate_limit(request)
     settings = request.app.state.settings
-    acks: list[TranscriptEventAck] = []
+    results: list[BatchItemResult] = []
     accepted = 0
     duplicates = 0
+    rejected = 0
 
-    for item in batch.events:
+    for idx, raw_item in enumerate(batch.events):
+        raw_ev_id = (
+            str(raw_item.get("event_id")) if isinstance(raw_item, dict) and "event_id" in raw_item else None
+        )
+        raw_call_id = (
+            str(raw_item.get("call_id")) if isinstance(raw_item, dict) and "call_id" in raw_item else None
+        )
         try:
-            res = ingest_transcript_event(db, item, settings)
-            acks.append(res.ack)
+            validated = TranscriptEventIn.model_validate(raw_item)
+        except ValidationError as exc:
+            rejected += 1
+            results.append(
+                BatchItemResult(
+                    index=idx,
+                    event_id=raw_ev_id,
+                    call_id=raw_call_id,
+                    status="REJECTED",
+                    error=str(exc.errors()[0].get("msg", "Validation error")),
+                )
+            )
+            continue
+
+        try:
+            res = ingest_transcript_event(db, validated, settings)
             if res.ack.duplicate:
                 duplicates += 1
+                item_status = "DUPLICATE"
             else:
                 accepted += 1
+                item_status = "ACCEPTED"
+            results.append(
+                BatchItemResult(
+                    index=idx,
+                    event_id=res.ack.event_id,
+                    call_id=res.ack.call_id,
+                    sequence_number=res.ack.sequence_number,
+                    status=item_status,
+                    duplicate=res.ack.duplicate,
+                    outbox_id=res.ack.outbox_id,
+                )
+            )
         except DuplicateConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            rejected += 1
+            results.append(
+                BatchItemResult(
+                    index=idx,
+                    event_id=validated.event_id,
+                    call_id=validated.call_id,
+                    sequence_number=validated.sequence_number,
+                    status="REJECTED",
+                    error=str(exc),
+                )
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            rejected += 1
+            results.append(
+                BatchItemResult(
+                    index=idx,
+                    event_id=validated.event_id,
+                    call_id=validated.call_id,
+                    sequence_number=validated.sequence_number,
+                    status="REJECTED",
+                    error=f"Database error: {type(exc).__name__}",
+                )
+            )
 
-    return BatchIngestionResponse(accepted=accepted, duplicates=duplicates, events=acks)
+    return BatchIngestionResponse(
+        total=len(batch.events),
+        accepted=accepted,
+        duplicates=duplicates,
+        rejected=rejected,
+        results=results,
+    )
 
 
 def _build_call_summary(db: Session, call: Call) -> CallSummaryOut:
@@ -158,7 +230,11 @@ def _build_call_summary(db: Session, call: Call) -> CallSummaryOut:
 
 
 @router.get("/api/v1/calls/{call_id}", response_model=CallSummaryOut, tags=["audits"])
-def get_call(call_id: str, db: Session = Depends(get_db)) -> CallSummaryOut:
+def get_call(
+    call_id: str,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> CallSummaryOut:
     call = db.get(Call, call_id)
     if call is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Call '{call_id}' not found")
@@ -166,7 +242,11 @@ def get_call(call_id: str, db: Session = Depends(get_db)) -> CallSummaryOut:
 
 
 @router.get("/api/v1/calls/{call_id}/audit", response_model=CallAuditDetailOut, tags=["audits"])
-def get_call_audit(call_id: str, db: Session = Depends(get_db)) -> CallAuditDetailOut:
+def get_call_audit(
+    call_id: str,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> CallAuditDetailOut:
     call = db.get(Call, call_id)
     if call is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Call '{call_id}' not found")
@@ -236,6 +316,7 @@ def list_violations(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
 ) -> list[ViolationOut]:
     stmt = select(Violation).order_by(Violation.created_at.desc())
     if call_id:
@@ -273,7 +354,10 @@ def list_violations(
 
 
 @router.get("/api/v1/policies", response_model=PoliciesResponseOut, tags=["policies"])
-def list_policies(request: Request) -> PoliciesResponseOut:
+def list_policies(
+    request: Request,
+    _role: str = Depends(require_reviewer_auth),
+) -> PoliciesResponseOut:
     redis_cache = getattr(request.app.state, "redis_cache", None)
     bundle = request.app.state.policy_bundle
     cache_key = f"vg:policies:{bundle.bundle_version}"
@@ -312,5 +396,18 @@ def list_policies(request: Request) -> PoliciesResponseOut:
 
 
 @router.get("/api/v1/metrics", response_model=MetricsOut, tags=["observability"])
-def get_metrics(db: Session = Depends(get_db)) -> MetricsOut:
+def get_metrics(
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> MetricsOut:
     return collect_metrics(db)
+
+
+@router.post("/api/v1/admin/outbox/recover", tags=["admin"])
+def recover_outbox(
+    include_dead_letter: bool = False,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> dict[str, int]:
+    recovered = recover_outbox_events(db, include_dead_letter=include_dead_letter)
+    return {"recovered_outbox_events": recovered}

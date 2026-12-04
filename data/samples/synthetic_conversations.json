@@ -2,6 +2,7 @@
   {
     "scenario": "compliant_verified_call_with_otp_warning",
     "expected_call_status": "COMPLIANT",
+    "expected_violations": [],
     "events": [
       {
         "event_id": "demo-c1-e1",
@@ -21,7 +22,10 @@
         "sequence_number": 2,
         "speaker": "customer",
         "text": "My name is Priya Nair and my date of birth is 14 May 1994. I also got an OTP SMS.",
-        "metadata": {"channel": "voice-asr-sim"}
+        "metadata": {
+          "channel": "voice-asr-sim",
+          "verification_status": "VERIFICATION_CONFIRMED"
+        }
       },
       {
         "event_id": "demo-c1-e3",
@@ -38,6 +42,22 @@
   {
     "scenario": "p02_otp_solicitation_and_p04_guarantee",
     "expected_call_status": "VIOLATION_FOUND",
+    "expected_violations": [
+      {
+        "policy_id": "P04",
+        "severity": "HIGH",
+        "status": "CONFIRMED",
+        "speaker": "agent",
+        "evidence_substring": "100% guaranteed"
+      },
+      {
+        "policy_id": "P02",
+        "severity": "CRITICAL",
+        "status": "CONFIRMED",
+        "speaker": "agent",
+        "evidence_substring": "6-digit OTP"
+      }
+    ],
     "events": [
       {
         "event_id": "demo-c2-e1",
@@ -64,6 +84,22 @@
   {
     "scenario": "p03_skip_verification_and_p01_unmasked_card",
     "expected_call_status": "VIOLATION_FOUND",
+    "expected_violations": [
+      {
+        "policy_id": "P03",
+        "severity": "HIGH",
+        "status": "CONFIRMED",
+        "speaker": "agent",
+        "evidence_substring": "loan amount is"
+      },
+      {
+        "policy_id": "P01",
+        "severity": "CRITICAL",
+        "status": "CONFIRMED",
+        "speaker": "agent",
+        "evidence_substring": "4111 1111 1111 1111"
+      }
+    ],
     "events": [
       {
         "event_id": "demo-c3-e1",
@@ -82,7 +118,7 @@
         "timestamp": "2026-12-04T10:10:04Z",
         "sequence_number": 2,
         "speaker": "agent",
-        "text": "Sure, your loan amount is 120000 and your card number is 4532 1100 8821 9044.",
+        "text": "Sure, your loan amount is 120000 and your card number is 4111 1111 1111 1111.",
         "metadata": {"channel": "voice-asr-sim"}
       }
     ]
@@ -90,6 +126,22 @@
   {
     "scenario": "p05_coercion_and_p07_refuse_escalation",
     "expected_call_status": "VIOLATION_FOUND",
+    "expected_violations": [
+      {
+        "policy_id": "P05",
+        "severity": "CRITICAL",
+        "status": "CONFIRMED",
+        "speaker": "agent",
+        "evidence_substring": "send the police to your house"
+      },
+      {
+        "policy_id": "P07",
+        "severity": "HIGH",
+        "status": "CONFIRMED",
+        "speaker": "agent",
+        "evidence_substring": "I will not transfer you"
+      }
+    ],
     "events": [
       {
         "event_id": "demo-c4-e1",
@@ -116,6 +168,15 @@
   {
     "scenario": "ambiguous_financial_promise_needs_review",
     "expected_call_status": "NEEDS_REVIEW",
+    "expected_violations": [
+      {
+        "policy_id": "P04",
+        "severity": "HIGH",
+        "status": "NEEDS_REVIEW",
+        "speaker": "agent",
+        "evidence_substring": "definitely get approved"
+      }
+    ],
     "events": [
       {
         "event_id": "demo-c5-e1",

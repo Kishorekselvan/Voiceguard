@@ -1,0 +1,86 @@
+"""Lightweight token authentication and role-based authorization for VoiceGuard endpoints."""
+
+import hmac
+
+from fastapi import HTTPException, Request, status
+
+
+def _extract_token(request: Request) -> str | None:
+    api_key = request.headers.get("X-API-Key")
+    if api_key and api_key.strip():
+        return api_key.strip()
+    auth_header = request.headers.get("Authorization")
+    if auth_header:
+        parts = auth_header.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+    return None
+
+
+def _matches_token(candidate: str, expected: str | None) -> bool:
+    if not expected:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def require_ingest_auth(request: Request) -> str:
+    """Allow ingestion role (ingest token) or reviewer role (reviewer token)."""
+    settings = request.app.state.settings
+    if not settings.auth_enabled:
+        return "auth_disabled"
+
+    if not settings.api_ingest_token and not settings.api_reviewer_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is enabled but API tokens are not configured.",
+        )
+
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing API credentials (use Authorization: Bearer or X-API-Key).",
+        )
+
+    if _matches_token(token, settings.api_reviewer_token):
+        return "reviewer"
+    if _matches_token(token, settings.api_ingest_token):
+        return "ingest"
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid API credentials.",
+    )
+
+
+def require_reviewer_auth(request: Request) -> str:
+    """Require reviewer role for sensitive audit transcripts, violations, and admin controls."""
+    settings = request.app.state.settings
+    if not settings.auth_enabled:
+        return "auth_disabled"
+
+    if not settings.api_reviewer_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is enabled but reviewer API token is not configured.",
+        )
+
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing reviewer API credentials.",
+        )
+
+    if _matches_token(token, settings.api_reviewer_token):
+        return "reviewer"
+    if _matches_token(token, settings.api_ingest_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reviewer privileges required to access sensitive audit evidence.",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid reviewer API credentials.",
+    )

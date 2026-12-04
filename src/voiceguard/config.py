@@ -23,8 +23,13 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
 
+    # Security / Auth (configure via environment variables; never hardcode production secrets)
+    auth_enabled: bool = True
+    api_ingest_token: str | None = None
+    api_reviewer_token: str | None = None
+
     # Database
-    database_url: str = Field(default="postgresql+psycopg://voiceguard:voiceguard@localhost:5432/voiceguard")
+    database_url: str = Field(default="postgresql+psycopg://voiceguard:voiceguard@127.0.0.1:5432/voiceguard")
     db_pool_size: int = 10
     db_max_overflow: int = 20
 

@@ -1,32 +1,38 @@
 # AI Assistance Audit Log
 
-This log records actual AI coding assistance used during the development of VoiceGuard, architectural decisions made, genuine defects uncovered during testing/execution, and how each defect was verified and fixed.
+This log records actual AI coding assistance used during the development and remediation of VoiceGuard, architectural decisions made, genuine defects uncovered during testing/execution, and how each defect was verified and fixed.
 
 ## 1. AI Assistant Usage
 - **Tool**: Antigravity IDE coding agent.
-- **Scope of Assistance**: Scaffolding Python package layout, SQLAlchemy ORM models, FastAPI endpoints, YAML policy catalog, deterministic rule engine, Kafka KRaft outbox/worker pipeline, Locust benchmark harness, Docker Compose configuration, unit/invariant/integration tests, and documentation.
-- **Verification Principle**: All behavior claims, test counts, Docker runs, and benchmark metrics in this repository were executed locally and verified from direct command outputs.
+- **Scope of Assistance**: Initial prototype scaffolding (`main`), remediation and hardening on `fix/voiceguard-correctness` (`FIX-01` through `FIX-14`), regression/invariant/integration test suites, Alembic migration repair, and documentation updates.
+- **Verification Principle**: All behavior claims, test counts, Docker Compose runs, and benchmark metrics in this repository were executed locally and verified from direct command outputs.
 
-## 2. Genuine Defects Investigated and Fixed
+## 2. Genuine Defects Investigated and Fixed (Initial Prototype)
 
-### Defect 1: `P02` Digit-Count Regex & Quoted-Attribution Gap
-- **Discovery**: Initial execution of `tests/unit/test_rule_engine.py::test_p02_positive_and_negative_with_adversarial_cases` failed on two cases:
-  1. `"PLEASE SHARE YOUR 6-DIGIT OTP, RIGHT NOW!"` returned `COMPLIANT` because `P02_REQUEST_SECRET_CREDENTIAL` in `policies/policies.yaml` used `\d{4,6}[- ]digit` (matching 4–6 digit numbers like `1234-digit`) instead of `\d{1,2}[- ]digit` (matching `6-digit`).
-  2. `'If someone called and asked, "tell me your OTP", that is fraud.'` triggered a false positive because `_QUOTED_ATTRIBUTION_RE` in `src/voiceguard/detection/engine.py` required the attribution verb immediately after the subject (`someone asked`) and missed `someone called and asked`.
-- **Fix & Verification**: Updated `policies/policies.yaml` to `(?:\d{1,2}[- ]digit\s+)?` and expanded `_QUOTED_ATTRIBUTION_RE` to allow up to 40 non-sentence-ending characters between subject and attribution verb. Verified via `pytest -m "not integration" -v` (35 passed).
+1. **`P02` Digit-Count Regex & Quoted-Attribution Gap**: Updated `policies/policies.yaml` to `(?:\d{1,2}[- ]digit\s+)?` (matching `6-digit OTP`) and expanded `_QUOTED_ATTRIBUTION_RE` in `src/voiceguard/detection/engine.py`.
+2. **SQLAlchemy Flush Ordering Foreign-Key Violation on PostgreSQL**: Added `session.flush()` immediately after `session.add(db_event)` in `src/voiceguard/ingestion/service.py` and after `session.add(existing_policy)` in `src/voiceguard/policies/registry.py`.
+3. **Concurrent Status Overwrite Race Between Outbox Publisher and Audit Worker**: Replaced ORM read-modify-write in `src/voiceguard/messaging/outbox_publisher.py` with conditional SQL `UPDATE transcript_events SET processing_status = 'PUBLISHED' WHERE ... AND processing_status = 'ACCEPTED'`.
+4. **`P01` Double-Match on 16-Digit Card Numbers**: Added lookbehind/lookahead boundaries to `P01_UNMASKED_PAN_OR_AADHAAR` in `policies/policies.yaml`.
+5. **Locust Benchmark Premature `GET /audit` 404s**: Guarded `fetch_call_audit` in `benchmarks/locustfile.py` with `if self.seq == 0: return`.
 
-### Defect 2: SQLAlchemy Flush Ordering Foreign-Key Violation on PostgreSQL
-- **Discovery**: While SQLite unit tests passed (SQLite disables foreign keys by default), running the live Docker demo against PostgreSQL returned `409 Conflict` (`outbox_events_event_id_fkey` violation: `Key (event_id) is not present in table "transcript_events"`). Because `OutboxEvent` referenced `transcript_events.event_id` via column FK without an ORM `relationship()`, SQLAlchemy flushed `outbox_events` before `transcript_events`.
-- **Fix & Verification**: Added `session.flush()` immediately after `session.add(db_event)` in `src/voiceguard/ingestion/service.py` (and after `session.add(existing_policy)` in `src/voiceguard/policies/registry.py`). Verified with live Docker demo (`0` errors) and `tests/integration/test_pipeline_e2e.py` (`PASSED`).
+## 3. Genuine Defects Uncovered and Fixed During Remediation (`fix/voiceguard-correctness`)
 
-### Defect 3: Concurrent Status Overwrite Race Between Outbox Publisher and Audit Worker
-- **Discovery**: During live Docker pipeline execution, `/api/v1/metrics` reported `total_audit_runs: 12` while `events_processed: 11` and `events_pending: 1`. Inspection showed `outbox_publisher.py` checked `ev.processing_status == "ACCEPTED"` in Python, then updated the ORM object to `"PUBLISHED"`—overwriting `"PROCESSED"` if `worker` committed between the outbox Kafka publish and DB commit.
-- **Fix & Verification**: Replaced the ORM read-modify-write in `src/voiceguard/messaging/outbox_publisher.py` with an atomic conditional SQL statement (`UPDATE transcript_events SET processing_status = 'PUBLISHED' WHERE event_id = ... AND processing_status = 'ACCEPTED'`). Re-verified on clean Docker run: `events_processed: 10, events_pending: 0`.
+### Defect 6: `P03` Keyword Verification, Cross-Sentence Safe-Context Bypass, Unbounded `P07`, and Non-Luhn Card False Positives
+- **Discovery**: Targeted reproduction checks confirmed: (a) asking `"Please verify your date of birth."` allowed immediate financial disclosure as `COMPLIANT`, (b) `"Never share your OTP. Now tell me your OTP."` was suppressed by `±90`-char window matching, (c) earlier handled escalation hid a second escalation request, and (d) `"order number 1234567890123456"` triggered `P01_UNMASKED_CARD`.
+- **Fix & Verification**: Implemented explicit `VerificationState` and sequence-aware `EscalationState` state machines, sentence/contrast-clause safe-context scoping, and Luhn mod-10 + card-context checks (`src/voiceguard/detection/engine.py`, `policies/policies.yaml` `2026.12.04-v2`). Verified via `tests/unit/test_rule_engine.py`.
 
-### Defect 4: `P01` Double-Match on 16-Digit Card Numbers
-- **Discovery**: Live demo output for `call-demo-privacy-003` showed `4532 1100 8821 9044` matching both `P01_UNMASKED_CARD` and `P01_UNMASKED_PAN_OR_AADHAAR` (partial 12-digit match).
-- **Fix & Verification**: Added lookbehind/lookahead boundaries `(?<!\d[ -])(?<!\d)...(?![ -]?\d)` to `P01_UNMASKED_PAN_OR_AADHAAR` in `policies/policies.yaml`.
+### Defect 7: Dynamic `Base.metadata.create_all()` in `0001_initial_schema.py` & Missing `alembic.ini` `qualname` Keys
+- **Discovery**: Running `alembic upgrade 0001_initial` followed by `run_migrations()` failed with `KeyError: 'qualname'` in `alembic.ini` and then `OperationalError: duplicate column name: locked_at` because `0001_initial_schema.py` called `Base.metadata.create_all()`, which already created columns introduced in `0002_outbox_lease.py`.
+- **Fix & Verification**: Fixed `[logger_sqlalchemy]`/`[logger_alembic]` `qualname` keys and `path_separator = os` in `alembic.ini`, rewrote `migrations/versions/0001_initial_schema.py` with explicit static DDL (`op.create_table` / `op.create_index`), added PostgreSQL advisory locking in `run_migrations()`, and verified via `test_alembic_fresh_and_incremental_upgrade`.
 
-### Defect 5: Locust Benchmark Premature `GET /audit` 404s
-- **Discovery**: Initial Stage 2 and Stage 3 Locust runs recorded 9 HTTP `404` failures (`stage2_medium_failures.csv`) when `VoiceGuardUser` randomly picked `fetch_call_audit` before sending its first transcript event (`self.seq == 0`).
-- **Fix & Verification**: Guarded `fetch_call_audit` in `benchmarks/locustfile.py` with `if self.seq == 0: return`. Re-running `scripts/run_benchmark.py` achieved `0.0%` HTTP failures across all 3 stages (3,804 total requests).
+### Defect 8: `docker compose up --abort-on-container-exit --exit-code-from demo` Aborting on `migrate` Exit
+- **Discovery**: Running the one-command demo with an always-on one-shot `migrate` service caused Docker Compose to stop the entire stack the moment `voiceguard-migrate` exited `0`, before `demo` ran.
+- **Fix & Verification**: Scoped the standalone `migrate` service to `profiles: ["migrate"]` in `docker-compose.yml` while `api` executes advisory-locked `run_migrations()` prior to `/ready` returning `200`. Verified via `docker compose up --build --abort-on-container-exit --exit-code-from demo` (exit code `0`).
+
+### Defect 9: Windows Dual-Stack `localhost` (`::1` -> `127.0.0.1`) Stall & P99 Tail Latency Artifact
+- **Discovery**: After hardening `docker-compose.yml` ports to `127.0.0.1`, host benchmark/test scripts targeting `localhost` suffered multi-second HTTP P99 spikes (`~2,100 ms`), ~2-minute `psycopg` connection delays, and Kafka external metadata timeouts (`localhost:9092`).
+- **Fix & Verification**: Updated host defaults (`scripts/run_benchmark.py`, `scripts/run_demo.py`, `src/voiceguard/config.py`, `.env.example`, integration tests) and `KAFKA_ADVERTISED_LISTENERS` (`EXTERNAL://127.0.0.1:9092` in `docker-compose.yml`) to use IPv4 `127.0.0.1`. Host `psycopg` connection latency dropped to `~29 ms` and integration tests completed in `~5–6 s`.
+
+### Defect 10: PostgreSQL `READ COMMITTED` TOCTOU Race on Concurrent Identical `event_id` Ingestion
+- **Discovery**: Under 10-thread concurrent duplicate HTTP ingestion (`tests/integration/test_postgres_kafka_invariants.py`), PostgreSQL intermittently returned `409 Conflict` (`Sequence number 1 already exists ... existing event_id=...`) when Thread 1 committed between Thread 2's `event_id` check and `(call_id, sequence_number)` check, or raced on first-time `calls` primary key insertion.
+- **Fix & Verification**: Updated `src/voiceguard/ingestion/service.py` to check `seq_existing.event_id == event.event_id` idempotently and serialize per-`call_id` intake on PostgreSQL via `pg_insert(Call).on_conflict_do_nothing` + `SELECT ... FOR UPDATE` with locked re-checks. Verified with 15 rounds × 10 concurrent threads (`0` unexpected errors) and back-to-back runs of `pytest tests/integration -v`.

@@ -1,33 +1,32 @@
 # VoiceGuard Technical Submission Summary
 
-VoiceGuard is an event-driven compliance auditing platform designed to continuously evaluate autonomous voice-agent transcripts against versioned safety and regulatory policies (`P01`–`P07`, prototype assumptions with `approved_by_yubi: false`).
+VoiceGuard is an event-driven compliance auditing platform evaluating autonomous voice-agent transcripts against versioned prototype safety and regulatory policies (`P01`–`P07`, bundle `2026.12.04-v2`, `approved_by_yubi: false`).
 
-## 1. Correctness and System Invariants (35%)
+## 1. Correctness and System Invariants
 
 VoiceGuard enforces at-least-once delivery with strict database-backed idempotency rather than claiming distributed exactly-once semantics:
-- **Transactional Outbox**: `POST /api/v1/events` validates incoming `TranscriptEventIn` payloads, computes a canonical SHA-256 `payload_hash`, and persists `calls`, `transcript_events`, and `outbox_events` in one PostgreSQL transaction. Duplicate `event_id` deliveries with identical hashes return `duplicate=True`; conflicting payloads raise `409 Conflict`.
-- **Per-Call Ordering & Concurrency Safety**: Kafka messages are keyed by `call_id`, pinning all turns of a call to one partition. The audit worker locks the `calls` row (`SELECT ... FOR UPDATE`), validates `sequence_number == last_processed_sequence + 1`, and routes premature events (`OutOfOrderEventError`) to `voiceguard.call-events-retry` before committing offsets.
-- **Immutable Evidence & Policy Pinning**: Every `calls` record pins `active_policy_version` on its first audit so mid-call policy updates never silently mutate an active audit. Confirmed violations store exact `evidence_text` and character offsets `[start_offset:end_offset]` matching the persisted transcript. Unique constraints on `(event_id, policy_bundle_version)` and `(call_id, event_id, policy_id, rule_id, start_offset, end_offset)` make retries and worker replays idempotent.
-- **Fail-Safe AI Boundaries**: Optional Ollama evaluation (`AI_ENABLED`) is never invoked on clean turns, cannot override confirmed deterministic violations, and maps timeouts or malformed JSON to `INCONCLUSIVE`—never `COMPLIANT`. All 12 mandatory invariants pass automated verification (`tests/invariants/test_system_invariants.py`).
+- **Concurrency-Safe Transactional Outbox**: `POST /api/v1/events` computes canonical SHA-256 `payload_hash`, serializes first-time `calls` creation via PostgreSQL `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE`, and atomically commits `calls`, `transcript_events`, and `outbox_events`. Identical `event_id` retries return `202` (`duplicate=True`); conflicting payloads or mismatched `event_id` on an existing `(call_id, sequence_number)` return `409 Conflict`. `POST /api/v1/events/batch` implements independent per-item partial-success semantics.
+- **Leased Outbox & Poison-Safe Worker**: `outbox_publisher.py` claims due rows with a 30s `PUBLISHING` lease (`locked_at`, `locked_by`), reclaims stale leases, marks exhausted broker outages `RECOVERABLE_FAILURE`, and supports recovery via `--recover` or `/api/v1/admin/outbox/recover`. `worker.py` consumes Kafka manually (`enable.auto.commit=False`), quarantines malformed JSON or missing `event_id` payloads without crashing, persists `DLQ_PUBLISH_FAILED` if DLQ publishing fails, and skips offset commits on DB errors.
+- **Context & State-Machine Rule Engine**: `engine.py` replaces keyword matching with `VerificationState` (`NOT_STARTED` → `CHALLENGE_ISSUED` → `RESPONSE_RECEIVED` → `VERIFICATION_CONFIRMED`/`VERIFICATION_FAILED`, `P03` v1.1.0), sequence-aware `EscalationState` resetting on each customer request (`P07` v1.1.0), Luhn mod-10 + card-context checks excluding order/tracking IDs (`P01` v1.1.0), and sentence/contrast-clause safe-context scoping.
+- **Immutable Policy Snapshots & AI Trust**: `registry.py` rejects mutated content on existing versions (`PolicyImmutabilityError`) and fails safe (`INCONCLUSIVE`) if historical snapshots are deleted. Optional Ollama evaluation (`evaluator.py`) rejects unknown `policy_id` or fabricated `evidence_quote` outputs as `INCONCLUSIVE` and never promotes `NEEDS_REVIEW` to `CONFIRMED`.
 
-## 2. Software Engineering Rigor and Maintainability (25%)
+## 2. Software Engineering Rigor and Security
 
-- **Modular Package Layout**: Clean separation across `api`, `schemas`, `ingestion`, `messaging`, `policies`, `detection`, `llm`, `evaluation`, `database`, and `observability` under `src/voiceguard/`.
-- **Context-Aware Rule Engine**: `policies/policies.yaml` is validated at startup via Pydantic (checking regex syntax, duplicate policy/rule IDs, and provenance). The engine distinguishes agent vs. customer speech, safe warnings ("never share your OTP"), quoted speech, hypotheticals, multi-chunk split sentences, and conversation-level KYC/escalation history (`P03`, `P07`).
-- **Observability & Hygiene**: Structured JSON logs automatically redact card numbers, PAN/Aadhaar patterns, and transcript text (`redact_sensitive_text`). All 35 unit/invariant tests, 1 live Docker integration test, and `ruff check` pass with zero errors.
+- **Modular Package & Authoritative Migrations**: Separated packages under `src/voiceguard/` with Alembic migrations `0001_initial_schema.py` → `0002_outbox_lease.py` protected by a PostgreSQL advisory lock.
+- **Role-Based Auth & Hygiene**: Constant-time token auth (`auth.py`) protects ingestion (`API_INGEST_TOKEN`) and sensitive reviewer/admin routes (`API_REVIEWER_TOKEN`), while `/health` and `/ready` stay public. Logs redact card/PAN/Aadhaar/OTP patterns, transcripts, and auth tokens; Docker ports bind strictly to `127.0.0.1`.
+- **Verification**: `ruff check`, **42** unit/invariant tests (plus `AI_ENABLED=false`), **4** real PostgreSQL + Kafka KRaft integration tests (pass back-to-back), and the assertion-validated Docker demo (`23.35s` clean stack run) all pass.
 
-## 3. Performance Optimization and Quantitative Depth (20%)
+## 3. Quantitative Performance and Bottleneck Analysis
 
-Using illustrative operational assumptions (100,000 calls/day ≈ 116 events/s average, 1,160 events/s 10× burst), we benchmarked the single-node Docker prototype (i7-1360P, 2 GB Docker Linux VM, `AI_ENABLED=false`) across three Locust stages:
-- **Stage 1 (10 users, 15s)**: 62.14 HTTP RPS, 0.0% failures, API P50/P95/P99 = 28/99/130 ms, 645 unique events processed (39.37 ev/s), worker P50 = 6.06 ms, E2E P50 = 296.08 ms.
-- **Stage 2 (30 users, 20s)**: 75.33 HTTP RPS, 0.0% failures, API P50/P95 = 260/430 ms, 1,074 unique events (49.76 ev/s), E2E P50 = 1,908.86 ms.
-- **Stage 3 (60 users, 20s)**: 76.30 HTTP RPS, 0.0% failures, API P50/P95/P99 = 620/970/1,200 ms, 1,158 unique events (53.53 ev/s), 80 duplicates suppressed, 0 DLQ, 0 Kafka lag after drain, **100.0% terminal completion**.
+Against modelled targets (100,000 calls/day ≈ 116 events/s average; ~1,160 events/s 10× burst—illustrative assumptions only), we benchmarked the single-node Docker prototype (Windows 11, i7-1360P, 2 GB Docker VM, `AI_ENABLED=false`) across three Locust stages:
+- **`stage1_smoke` (10 users, 15s)**: 56.24 RPS, 0.0% HTTP fail, API P50/P95/P99 = 33/170/280 ms, 569/569 audited (35.00 ev/s), 0 DLQ, 0 lag, worker P50 = 8.48 ms, E2E P50 = 282.83 ms.
+- **`stage2_sustained` (30 users, 25s)**: 61.00 RPS, 0.0% HTTP fail, API P50/P95/P99 = 290/780/980 ms, 1,127/1,127 audited (42.64 ev/s), 0 DLQ, 0 lag, worker P50 = 8.77 ms, E2E P50 = 6,278.79 ms.
+- **`stage3_burst` (60 users, 20s)**: 64.43 RPS, 0.0% HTTP fail, API P50/P95/P99 = 740/1,400/1,600 ms, 1,033/1,033 audited (48.04 ev/s), 0 DLQ, 0 lag, worker P50 = 8.00 ms, E2E P50 = 5,624.48 ms, 0 duplicate findings.
 
-**Optimization & Bottleneck Analysis**: During initial profiling, per-message `producer.flush()` in the outbox publisher created unnecessary round-trips; replacing it with batch `publish_many` reduced single-batch broker overhead. The remaining single-node ceiling (~76 RPS / 54 ev/s) is bounded by single-process Uvicorn intake and PostgreSQL transaction latency rather than deterministic rule evaluation (~6.1 ms P50). We explicitly do **not** claim verified 100k calls/day capacity on a single laptop node; horizontal scaling across multiple API workers and 3 partition-aligned Kafka workers is the clear scaling path.
+Diagnosing a Windows dual-stack `localhost` (`::1` → `127.0.0.1`) IPv6 fallback stall reduced host DB probe latency to ~2 ms and cut integration suite runtime from 18.5s to ~5–6s. Deterministic rule evaluation (`~8 ms` P50) is not the bottleneck; single-process Uvicorn intake and PostgreSQL transactional locking cap single-node throughput (~48 ev/s). Horizontal API and 3-partition worker scaling is required—and not yet measured—before claiming 100k calls/day capacity.
 
-## 4. Technical Defense and Architectural Mastery (20%)
+## 4. Key Architectural Tradeoffs
 
-Key defensible design decisions:
-- **Why PostgreSQL Outbox + Kafka KRaft?** Dual-writing API → DB + Kafka risks lost events or phantom messages on crash; the transactional outbox guarantees durable intake before asynchronous Kafka fan-out, while KRaft removes ZooKeeper complexity.
-- **Why Deterministic First, Optional LLM Second?** Regex/contextual rules give sub-10ms deterministic latency, exact character offsets, and zero hallucinated evidence; Ollama is reserved strictly for ambiguous `NEEDS_REVIEW` turns.
-- **Why Fail-Open Redis?** Redis accelerates policy reads and rate limiting when enabled (`--profile redis`), while PostgreSQL remains the authoritative source of truth so Redis outages never compromise audit correctness.
+- **PostgreSQL Outbox + Kafka KRaft**: Eliminates dual-write loss/phantom events while avoiding ZooKeeper.
+- **Deterministic First, Optional LLM Second**: Sub-10ms traceable offsets without hallucinated evidence; LLM failures degrade to `INCONCLUSIVE`.
+- **Fail-Open Redis**: Optional optimization layer (`--profile redis`) leaving PostgreSQL as sole source of truth.

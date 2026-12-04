@@ -17,8 +17,10 @@ logger = get_logger(__name__)
 class BrokerMessage:
     topic: str
     key: str | None
-    value: dict[str, Any]
+    value: dict[str, Any] | None
     raw_handle: Any = None
+    raw_bytes: bytes | None = None
+    decode_error: str | None = None
 
 
 class MessageProducer(Protocol):
@@ -75,7 +77,11 @@ class ConfluentKafkaProducer:
         """Produce a batch of messages and flush once, returning per-item error or None."""
         errors: list[str | None] = [None] * len(items)
         for idx, (topic, key, value) in enumerate(items):
-            payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
+            try:
+                payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
+            except Exception as exc:  # noqa: BLE001
+                errors[idx] = f"Serialization error: {exc}"
+                continue
 
             def _on_delivery(err: Any, _msg: Any, i: int = idx) -> None:
                 if err is not None:
@@ -120,13 +126,43 @@ class ConfluentKafkaConsumer:
                 return None
             raise RuntimeError(f"Kafka consumer error: {msg.error()}")
         raw_val = msg.value()
-        parsed = json.loads(raw_val.decode("utf-8")) if raw_val else {}
-        raw_key = msg.key().decode("utf-8") if msg.key() else None
+        raw_key = msg.key().decode("utf-8", errors="replace") if msg.key() else None
+        if not raw_val:
+            return BrokerMessage(
+                topic=msg.topic(),
+                key=raw_key,
+                value=None,
+                raw_handle=msg,
+                raw_bytes=raw_val,
+                decode_error="Empty message payload",
+            )
+        try:
+            parsed = json.loads(raw_val.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return BrokerMessage(
+                    topic=msg.topic(),
+                    key=raw_key,
+                    value=None,
+                    raw_handle=msg,
+                    raw_bytes=raw_val,
+                    decode_error=f"Expected JSON object, got {type(parsed).__name__}",
+                )
+        except Exception as exc:  # noqa: BLE001
+            return BrokerMessage(
+                topic=msg.topic(),
+                key=raw_key,
+                value=None,
+                raw_handle=msg,
+                raw_bytes=raw_val,
+                decode_error=f"Malformed JSON payload: {exc}",
+            )
+
         return BrokerMessage(
             topic=msg.topic(),
             key=raw_key,
             value=parsed,
             raw_handle=msg,
+            raw_bytes=raw_val,
         )
 
     def commit_message(self, message: BrokerMessage) -> None:
@@ -144,13 +180,27 @@ class InMemoryBroker(MessageProducer, MessageConsumer):
         self.topics: dict[str, deque[BrokerMessage]] = defaultdict(deque)
         self.subscribe_topics = subscribe_topics or []
         self.fail_next_publishes: int = 0
+        self.fail_topics: set[str] = set()
         self.committed_messages: list[BrokerMessage] = []
 
     def publish(self, topic: str, key: str, value: dict[str, Any]) -> None:
+        if topic in self.fail_topics:
+            raise RuntimeError(f"Simulated broker failure for topic '{topic}'")
         if self.fail_next_publishes > 0:
             self.fail_next_publishes -= 1
             raise RuntimeError("Simulated Kafka broker outage")
         self.topics[topic].append(BrokerMessage(topic=topic, key=key, value=dict(value)))
+
+    def publish_raw(self, topic: str, key: str | None, raw_bytes: bytes, decode_error: str | None = None) -> None:
+        self.topics[topic].append(
+            BrokerMessage(
+                topic=topic,
+                key=key,
+                value=None,
+                raw_bytes=raw_bytes,
+                decode_error=decode_error,
+            )
+        )
 
     def poll_message(self, timeout_seconds: float = 1.0) -> BrokerMessage | None:
         for topic in self.subscribe_topics:
@@ -193,6 +243,5 @@ def ensure_topics_exist(
             future.result(timeout=10.0)
             logger.info("Created Kafka topic", extra={"extra_data": {"topic": topic_name}})
         except Exception as exc:  # noqa: BLE001
-            # Ignore TOPIC_ALREADY_EXISTS races
             if "already exists" not in str(exc).lower():
                 raise

@@ -88,10 +88,10 @@ class TranscriptEventIn(BaseModel):
 
 
 class TranscriptEventBatchIn(BaseModel):
-    """Batch ingestion payload."""
+    """Partial-success batch ingestion payload accepting heterogeneous items for per-item outcomes."""
 
     model_config = ConfigDict(extra="forbid")
-    events: list[TranscriptEventIn] = Field(..., min_length=1, max_length=500)
+    events: list[dict[str, Any]] = Field(..., min_length=1, max_length=500)
 
 
 class TranscriptEventAck(BaseModel):
@@ -105,10 +105,27 @@ class TranscriptEventAck(BaseModel):
     outbox_id: str | None = None
 
 
+class BatchItemResult(BaseModel):
+    """Per-item outcome for partial-success batch ingestion."""
+
+    index: int
+    event_id: str | None = None
+    call_id: str | None = None
+    sequence_number: int | None = None
+    status: str  # ACCEPTED | DUPLICATE | REJECTED
+    duplicate: bool = False
+    outbox_id: str | None = None
+    error: str | None = None
+
+
 class BatchIngestionResponse(BaseModel):
+    """Partial-success batch ingestion summary accurately reflecting committed vs rejected items."""
+
+    total: int
     accepted: int
     duplicates: int
-    events: list[TranscriptEventAck]
+    rejected: int
+    results: list[BatchItemResult]
 
 
 class AudioSegmentMetadata(BaseModel):
@@ -208,6 +225,7 @@ class MetricsOut(BaseModel):
     events_pending: int
     events_dlq: int
     outbox_pending: int
+    outbox_retry_pending: int = 0
     outbox_published: int
     outbox_failed: int
     total_audit_runs: int
@@ -216,3 +234,4 @@ class MetricsOut(BaseModel):
     needs_review_findings: int
     processing_failures: int
     calls_by_status: dict[str, int]
+    audit_runs_by_status: dict[str, int] = Field(default_factory=dict)

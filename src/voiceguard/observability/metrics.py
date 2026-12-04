@@ -31,13 +31,18 @@ def collect_metrics(session: Session) -> MetricsOut:
     ).scalar_one()
 
     outbox_pending = session.execute(
-        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "PENDING")
+        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status.in_(["PENDING", "PUBLISHING"]))
+    ).scalar_one()
+    outbox_retry_pending = session.execute(
+        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "RETRY_PENDING")
     ).scalar_one()
     outbox_published = session.execute(
         select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "PUBLISHED")
     ).scalar_one()
     outbox_failed = session.execute(
-        select(func.count(OutboxEvent.outbox_id)).where(OutboxEvent.status == "FAILED")
+        select(func.count(OutboxEvent.outbox_id)).where(
+            OutboxEvent.status.in_(["FAILED", "RECOVERABLE_FAILURE", "DEAD_LETTER"])
+        )
     ).scalar_one()
 
     total_audit_runs = session.execute(select(func.count(AuditRun.audit_run_id))).scalar_one()
@@ -53,6 +58,11 @@ def collect_metrics(session: Session) -> MetricsOut:
     status_rows = session.execute(select(Call.status, func.count(Call.call_id)).group_by(Call.status)).all()
     calls_by_status = {str(status): int(cnt) for status, cnt in status_rows}
 
+    run_rows = session.execute(
+        select(AuditRun.final_status, func.count(AuditRun.audit_run_id)).group_by(AuditRun.final_status)
+    ).all()
+    audit_runs_by_status = {str(status): int(cnt) for status, cnt in run_rows}
+
     return MetricsOut(
         total_calls=int(total_calls),
         total_events=int(total_events),
@@ -60,6 +70,7 @@ def collect_metrics(session: Session) -> MetricsOut:
         events_pending=int(events_pending),
         events_dlq=int(events_dlq),
         outbox_pending=int(outbox_pending),
+        outbox_retry_pending=int(outbox_retry_pending),
         outbox_published=int(outbox_published),
         outbox_failed=int(outbox_failed),
         total_audit_runs=int(total_audit_runs),
@@ -68,4 +79,5 @@ def collect_metrics(session: Session) -> MetricsOut:
         needs_review_findings=int(needs_review_findings),
         processing_failures=int(processing_failures),
         calls_by_status=calls_by_status,
+        audit_runs_by_status=audit_runs_by_status,
     )

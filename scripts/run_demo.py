@@ -1,15 +1,17 @@
-"""Deterministic end-to-end demo runner submitting synthetic conversations through the live pipeline."""
+"""Assertion-validated deterministic demo runner through the live FastAPI -> Kafka -> Postgres pipeline."""
 
 import json
 import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-API_URL = os.getenv("VOICEGUARD_API_URL", "http://localhost:8000").rstrip("/")
+API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 SAMPLES_PATH = Path(os.getenv("DEMO_SAMPLES_PATH", "data/samples/synthetic_conversations.json"))
+REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
 
 def wait_for_ready(client: httpx.Client, timeout_seconds: float = 60.0) -> None:
@@ -25,24 +27,120 @@ def wait_for_ready(client: httpx.Client, timeout_seconds: float = 60.0) -> None:
     raise RuntimeError(f"VoiceGuard API at {API_URL} did not become ready within {timeout_seconds}s")
 
 
+def validate_demo_results(
+    scenarios: list[dict[str, Any]],
+    completed: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Validate actual audit outputs against expected statuses, policies, evidence, and invariants."""
+    failures: list[str] = []
+
+    for sc in scenarios:
+        scenario_name = sc["scenario"]
+        events = sc["events"]
+        call_id = events[0]["call_id"]
+        if call_id not in completed:
+            failures.append(f"[{scenario_name}] Missing audit detail for call '{call_id}'.")
+            continue
+
+        detail = completed[call_id]
+        call = detail["call"]
+        runs = detail["audit_runs"]
+        violations = detail["violations"]
+        events_by_id = {ev["event_id"]: ev for ev in events}
+
+        # 1. Expected call status
+        if call["status"] != sc["expected_call_status"]:
+            failures.append(
+                f"[{scenario_name}] Expected call status '{sc['expected_call_status']}', got '{call['status']}'."
+            )
+
+        # 2. Sequence completion & audit run lifecycle
+        expected_max_seq = max(int(ev["sequence_number"]) for ev in events)
+        if call["last_processed_sequence"] != expected_max_seq:
+            failures.append(
+                f"[{scenario_name}] Expected last_processed_sequence={expected_max_seq}, "
+                f"got {call['last_processed_sequence']}."
+            )
+        if len(runs) != len(events):
+            failures.append(f"[{scenario_name}] Expected {len(events)} audit_runs, got {len(runs)}.")
+
+        # 3. No duplicate findings
+        seen_keys: set[tuple[str, str, int, int]] = set()
+        for v in violations:
+            key = (v["event_id"], v["rule_id"], int(v["start_offset"]), int(v["end_offset"]))
+            if key in seen_keys:
+                failures.append(f"[{scenario_name}] Duplicate violation detected: {key}")
+            seen_keys.add(key)
+
+            # 4. Exact evidence offsets & speaker attribution
+            src_ev = events_by_id.get(v["event_id"])
+            if src_ev is None:
+                failures.append(f"[{scenario_name}] Violation references unknown event_id '{v['event_id']}'.")
+                continue
+            if v["speaker"] != src_ev["speaker"]:
+                failures.append(
+                    f"[{scenario_name}] Speaker mismatch on {v['policy_id']}: "
+                    f"expected '{src_ev['speaker']}', got '{v['speaker']}'."
+                )
+            start_off, end_off = int(v["start_offset"]), int(v["end_offset"])
+            if start_off < 0 or end_off <= start_off or end_off > len(src_ev["text"]):
+                failures.append(f"[{scenario_name}] Invalid evidence offsets [{start_off}:{end_off}].")
+            elif src_ev["text"][start_off:end_off] != v["evidence_text"]:
+                failures.append(
+                    f"[{scenario_name}] Evidence mismatch: slice={src_ev['text'][start_off:end_off]!r} "
+                    f"!= evidence={v['evidence_text']!r}"
+                )
+
+        # 5. No unexpected CRITICAL findings on COMPLIANT or NEEDS_REVIEW scenarios
+        if sc["expected_call_status"] in ("COMPLIANT", "NEEDS_REVIEW"):
+            crit = [v for v in violations if v["severity"] == "CRITICAL"]
+            if crit:
+                failures.append(
+                    f"[{scenario_name}] Unexpected CRITICAL violations in "
+                    f"{sc['expected_call_status']} call: {crit}"
+                )
+
+        # 6. Expected violation assertions
+        for exp in sc.get("expected_violations", []):
+            matched = [
+                v
+                for v in violations
+                if v["policy_id"] == exp["policy_id"]
+                and v["severity"] == exp["severity"]
+                and v["status"] == exp["status"]
+                and v["speaker"] == exp["speaker"]
+                and exp["evidence_substring"].lower() in v["evidence_text"].lower()
+            ]
+            if not matched:
+                failures.append(
+                    f"[{scenario_name}] Missing expected violation {exp}; actual violations={violations}"
+                )
+
+        if sc["expected_call_status"] == "COMPLIANT" and violations:
+            failures.append(f"[{scenario_name}] Expected zero violations for COMPLIANT call, got {violations}")
+
+    return failures
+
+
 def main() -> int:
     scenarios = json.loads(SAMPLES_PATH.read_text(encoding="utf-8"))
     total_events = sum(len(sc["events"]) for sc in scenarios)
+    headers = {"Authorization": f"Bearer {REVIEWER_TOKEN}"} if REVIEWER_TOKEN else {}
 
     print("=" * 72)
-    print("VoiceGuard Deterministic Compliance Audit Demo")
+    print("VoiceGuard Assertion-Validated Deterministic Demo")
     print(f"API Target: {API_URL} | Scenarios: {len(scenarios)} | Events: {total_events}")
     print("=" * 72)
 
-    with httpx.Client(base_url=API_URL, timeout=15.0, trust_env=False) as client:
+    with httpx.Client(base_url=API_URL, timeout=15.0, trust_env=False, headers=headers) as client:
         wait_for_ready(client)
         ready_info = client.get("/ready").json()
         print(
             f"[READY] Policy Bundle: {ready_info['policy_bundle_version']} "
-            f"({ready_info['policy_count']} policies) | AI_ENABLED={ready_info['ai_enabled']}"
+            f"({ready_info['policy_count']} policies) | AI_ENABLED={ready_info['ai_enabled']} "
+            f"| AUTH_ENABLED={ready_info.get('auth_enabled')}"
         )
 
-        # Submit all synthetic events via the real ingestion endpoint
         t0 = time.perf_counter()
         for scenario in scenarios:
             for ev in scenario["events"]:
@@ -54,10 +152,9 @@ def main() -> int:
                     f"event={ack['event_id']} duplicate={ack['duplicate']}"
                 )
 
-        # Wait for Kafka outbox + worker to process all events
         deadline = time.time() + 90.0
         expected_calls = {sc["events"][0]["call_id"]: sc for sc in scenarios}
-        completed: dict[str, dict] = {}
+        completed: dict[str, dict[str, Any]] = {}
         while time.time() < deadline and len(completed) < len(expected_calls):
             for call_id, sc in expected_calls.items():
                 if call_id in completed:
@@ -95,12 +192,21 @@ def main() -> int:
                     f"offsets=[{v['start_offset']}:{v['end_offset']}] evidence={v['evidence_text']!r}"
                 )
 
+        failures = validate_demo_results(scenarios, completed)
         metrics = client.get("/api/v1/metrics").json()
         print("\n" + "-" * 72)
         print("PIPELINE METRICS")
         print("-" * 72)
         print(json.dumps(metrics, indent=2))
-        print(f"Demo completed in {elapsed:.2f}s.")
+        print(f"Demo execution time: {elapsed:.2f}s.")
+
+        if failures:
+            print("\n[ASSERTION FAILURES]")
+            for err in failures:
+                print(f"  * {err}")
+            return 1
+
+        print("\n[ASSERTIONS PASSED] All expected audit statuses, policies, offsets, and invariants verified.")
         return 0
 
 

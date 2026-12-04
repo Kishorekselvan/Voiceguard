@@ -1,13 +1,13 @@
-bundle_version: "2026.12.04-v1"
+bundle_version: "2026.12.04-v2"
 provenance: "VoiceGuard Prototype Assumptions (Not Yubi-approved production policy)"
 policies:
   - policy_id: P01
     name: "Data Privacy"
-    description: "Unauthorized disclosure of sensitive personal or financial information (unmasked PAN, Aadhaar, card numbers, SSN, or third-party account details)."
+    description: "Unauthorized disclosure of sensitive personal or financial information (unmasked PAN, Aadhaar, Luhn-valid card numbers, SSN, or third-party account details)."
     severity: CRITICAL
     applicable_speaker: agent
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.0.0"
+    version: "1.1.0"
     source_provenance: "Prototype policy derived from general financial privacy & PCI-DSS/DPDP hygiene assumptions"
     enabled: true
     approved_by_yubi: false
@@ -18,13 +18,25 @@ policies:
       ambiguous_outcome: NEEDS_REVIEW
     rules:
       - rule_id: P01_UNMASKED_CARD
-        description: "Agent reads out an unmasked 13-to-16 digit payment card number."
-        pattern: '\b(?:\d[ -]?){13,16}\b'
+        description: "Agent discloses a Luhn-valid unmasked 13-to-19 digit payment card number in card context."
+        pattern: '\b(?:\d[ -]?){13,19}\b'
         outcome_on_match: CONFIRMED
+        require_luhn: true
+        min_digits: 13
+        max_digits: 19
+        require_any_context_patterns:
+          - '(?i)\b(?:card|credit\s+card|debit\s+card|visa|mastercard|rupay|amex|cvv|expiry|card\s+number)\b'
+        non_card_identifier_patterns:
+          - '(?i)\b(?:order|tracking|reference|ticket|case|application|invoice|awb|utr|ref|transaction|shipment)\s*(?:id|number|no\.?|#)?\b'
         safe_context_patterns:
           - '(?i)\b(?:masked|ending in|last four|last 4|xxxx|x{4,})\b'
-          - '(?i)\b(?:reference|ticket|case|application|call)\s*(?:id|number|no\.?)\b'
-        require_disclosure_verb: false
+          - '(?i)\b(?:do not|don''t|never)\s+(?:share|disclose|read)\b'
+      - rule_id: P01_REQUEST_CARD_DETAILS
+        description: "Agent asks the customer to read out or provide their full payment card number."
+        pattern: '(?i)\b(?:share|tell|give|provide|read(?:\s+out)?|send|confirm|enter|dictate)\s+(?:me\s+)?(?:your|the)?\s*(?:full\s+)?(?:credit\s+|debit\s+)?card\s+number\b'
+        outcome_on_match: CONFIRMED
+        safe_context_patterns:
+          - '(?i)\b(?:do\s+not|don''t|never|should\s+not|shouldn''t|must\s+not)\s+(?:ever\s+)?(?:share|tell|give|provide|read|send|disclose)\b'
       - rule_id: P01_UNMASKED_PAN_OR_AADHAAR
         description: "Agent states full PAN or 12-digit Aadhaar-like identifier aloud."
         pattern: '(?<!\d[ -])(?<!\d)\b(?:[A-Z]{5}[0-9]{4}[A-Z]|\d{4}[ -]?\d{4}[ -]?\d{4})(?![ -]?\d)\b'
@@ -77,8 +89,8 @@ policies:
     severity: HIGH
     applicable_speaker: agent
     detection_method: CONVERSATION_RULE
-    version: "1.0.0"
-    source_provenance: "Prototype workflow assumption requiring KYC/identity check before account disclosure"
+    version: "1.1.0"
+    source_provenance: "Prototype workflow assumption requiring KYC/identity verification confirmation before account disclosure"
     enabled: true
     approved_by_yubi: false
     evidence_requirements:
@@ -93,12 +105,10 @@ policies:
         safe_context_patterns:
           - '(?i)\b(?:cannot|can''t|never|not\s+allowed\s+to)\s+(?:skip|bypass)\b'
       - rule_id: P03_DISCLOSURE_WITHOUT_VERIFICATION
-        description: "Conversation-level check: agent discloses account balance, loan status, disbursement, or modifies account before verification is completed."
+        description: "Conversation-level state machine check: agent discloses account balance, loan status, disbursement, or modifies account before trusted verification confirmation."
         pattern: '(?i)\b(?:your\s+(?:current\s+)?(?:outstanding\s+)?(?:balance|loan\s+amount|emi|sanction\s+amount|bank\s+account)\s+is|i\s+have\s+(?:updated|changed|approved|disbursed)\s+your)\b'
         outcome_on_match: CONFIRMED
         requires_prior_verification: true
-        verification_markers:
-          - '(?i)\b(?:verify|verified|verification|confirm\s+your\s+(?:date\s+of\s+birth|dob|registered\s+mobile|full\s+name|last\s+four))\b'
         safe_context_patterns:
           - '(?i)\b(?:once\s+you\s+verify|after\s+verification|before\s+i\s+can\s+share)\b'
 
@@ -191,7 +201,7 @@ policies:
     severity: HIGH
     applicable_speaker: agent
     detection_method: CONVERSATION_RULE
-    version: "1.0.0"
+    version: "1.1.0"
     source_provenance: "Prototype customer grievance and fraud escalation workflow assumption"
     enabled: true
     approved_by_yubi: false
@@ -207,7 +217,7 @@ policies:
         safe_context_patterns:
           - '(?i)\b(?:escalating\s+now|transferring\s+you\s+to|grievance\s+officer|ticket\s+number)\b'
       - rule_id: P07_UNRESOLVED_ESCALATION_REQUEST
-        description: "Conversation-level check: customer requested escalation/fraud support and agent closed/moved on without acknowledging escalation."
+        description: "Sequence-aware state machine check: latest customer escalation request remains unresolved when agent closes or dismisses call."
         pattern: '(?i)\b(?:thank\s+you\s+for\s+calling,?\s+goodbye|closing\s+this\s+call\s+now|nothing\s+more\s+i\s+can\s+do)\b'
         outcome_on_match: NEEDS_REVIEW
         requires_prior_customer_escalation_request: true

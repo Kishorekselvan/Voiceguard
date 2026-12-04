@@ -1,4 +1,4 @@
-"""YAML-based Policy Registry with validation, duplicate checks, versioning, and DB sync."""
+"""YAML-based Policy Registry with validation, duplicate checks, immutable versioning, and DB sync."""
 
 import hashlib
 import json
@@ -13,6 +13,14 @@ from sqlalchemy.orm import Session
 
 from voiceguard.database.models import Policy, PolicyVersion
 from voiceguard.schemas.events import DetectionMethod, ViolationSeverity, ViolationStatus
+
+
+class PolicyImmutabilityError(Exception):
+    """Raised when attempting to alter policy content under an already-persisted version."""
+
+
+class MissingPolicySnapshotError(Exception):
+    """Raised when an audit requests a historical policy snapshot missing from storage."""
 
 
 class PolicyRuleDefinition(BaseModel):
@@ -31,6 +39,11 @@ class PolicyRuleDefinition(BaseModel):
     requires_prior_customer_escalation_request: bool = False
     escalation_request_markers: list[str] = Field(default_factory=list)
     escalation_handled_markers: list[str] = Field(default_factory=list)
+    require_luhn: bool = False
+    min_digits: int | None = None
+    max_digits: int | None = None
+    require_any_context_patterns: list[str] = Field(default_factory=list)
+    non_card_identifier_patterns: list[str] = Field(default_factory=list)
 
     @field_validator("pattern")
     @classmethod
@@ -47,6 +60,8 @@ class PolicyRuleDefinition(BaseModel):
         "verification_markers",
         "escalation_request_markers",
         "escalation_handled_markers",
+        "require_any_context_patterns",
+        "non_card_identifier_patterns",
     )
     @classmethod
     def validate_regex_list(cls, patterns: list[str]) -> list[str]:
@@ -113,8 +128,22 @@ class PolicyBundle(BaseModel):
 
 
 def compute_policy_checksum(policy: PolicyDefinition) -> str:
-    """Compute deterministic SHA-256 checksum for a policy definition."""
+    """Compute deterministic SHA-256 checksum for a canonicalized policy definition."""
     canonical = json.dumps(policy.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_bundle_checksum(bundle: PolicyBundle) -> str:
+    """Compute deterministic SHA-256 checksum across an entire PolicyBundle."""
+    canonical = json.dumps(
+        {
+            "bundle_version": bundle.bundle_version,
+            "provenance": bundle.provenance,
+            "policies": [p.model_dump(mode="json") for p in sorted(bundle.policies, key=lambda x: x.policy_id)],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -130,8 +159,43 @@ def load_policy_bundle(path: str | Path) -> PolicyBundle:
 
 
 def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
-    """Upsert policies and insert immutable policy_versions snapshots into PostgreSQL."""
+    """Synchronize policy registry to PostgreSQL while enforcing strict version immutability."""
+    existing_bundle_rows = (
+        session.execute(select(PolicyVersion).where(PolicyVersion.bundle_version == bundle.bundle_version))
+        .scalars()
+        .all()
+    )
+    incoming_checksums = {pol.policy_id: (pol.version, compute_policy_checksum(pol)) for pol in bundle.policies}
+
+    if existing_bundle_rows:
+        stored_map = {row.policy_id: (row.version, row.checksum) for row in existing_bundle_rows}
+        if stored_map != incoming_checksums:
+            raise PolicyImmutabilityError(
+                f"Policy bundle version '{bundle.bundle_version}' is immutable and already exists "
+                "with different policy content. Increment bundle_version to publish policy changes."
+            )
+
     for pol in bundle.policies:
+        checksum = incoming_checksums[pol.policy_id][1]
+
+        # Reject modifying an individual (policy_id, version) across bundles with different content
+        same_pol_ver_rows = (
+            session.execute(
+                select(PolicyVersion).where(
+                    PolicyVersion.policy_id == pol.policy_id,
+                    PolicyVersion.version == pol.version,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in same_pol_ver_rows:
+            if row.checksum != checksum:
+                raise PolicyImmutabilityError(
+                    f"Policy '{pol.policy_id}' version '{pol.version}' already exists with a different "
+                    "checksum. Bump policy version before altering rules."
+                )
+
         existing_policy = session.get(Policy, pol.policy_id)
         if existing_policy is None:
             existing_policy = Policy(
@@ -151,7 +215,6 @@ def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
             existing_policy.enabled = pol.enabled
             existing_policy.approved_by_yubi = pol.approved_by_yubi
 
-        checksum = compute_policy_checksum(pol)
         stmt = select(PolicyVersion).where(
             PolicyVersion.policy_id == pol.policy_id,
             PolicyVersion.version == pol.version,
@@ -173,20 +236,27 @@ def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
     session.commit()
 
 
-def load_bundle_for_version(session: Session, bundle_version: str, fallback_bundle: PolicyBundle) -> PolicyBundle:
-    """Reconstruct a PolicyBundle snapshot from DB for an ongoing audit's pinned bundle_version."""
-    if fallback_bundle.bundle_version == bundle_version:
-        return fallback_bundle
-
+def load_bundle_for_version(session: Session, bundle_version: str) -> PolicyBundle:
+    """Reconstruct the immutable PolicyBundle snapshot from DB; never falls back to current YAML."""
     rows = (
         session.execute(select(PolicyVersion).where(PolicyVersion.bundle_version == bundle_version))
         .scalars()
         .all()
     )
     if not rows:
-        return fallback_bundle
+        raise MissingPolicySnapshotError(
+            f"Policy snapshot for bundle_version '{bundle_version}' was not found in database."
+        )
 
-    policies = [PolicyDefinition.model_validate(row.definition_json) for row in rows]
+    policies: list[PolicyDefinition] = []
+    for row in rows:
+        pol = PolicyDefinition.model_validate(row.definition_json)
+        if compute_policy_checksum(pol) != row.checksum:
+            raise PolicyImmutabilityError(
+                f"Checksum mismatch for stored snapshot '{bundle_version}' policy '{pol.policy_id}'."
+            )
+        policies.append(pol)
+
     policies.sort(key=lambda p: p.policy_id)
     return PolicyBundle(
         bundle_version=bundle_version,

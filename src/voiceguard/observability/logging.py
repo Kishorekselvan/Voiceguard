@@ -11,7 +11,22 @@ _PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 _AADHAAR_RE = re.compile(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b")
 _OTP_RE = re.compile(r"(?i)\b(otp|pin|cvv|password|passcode)\s*(?:is|:|=)?\s*\d{3,8}\b")
 
-SENSITIVE_KEYS = frozenset({"text", "transcript", "evidence_text", "raw_text", "password", "otp", "cvv"})
+SENSITIVE_KEYS = frozenset(
+    {
+        "text",
+        "transcript",
+        "evidence_text",
+        "raw_text",
+        "password",
+        "otp",
+        "cvv",
+        "authorization",
+        "x-api-key",
+        "api_key",
+        "token",
+        "secret",
+    }
+)
 
 
 def redact_sensitive_text(value: str) -> str:

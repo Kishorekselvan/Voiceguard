@@ -27,6 +27,7 @@ class LLMEvaluationPayload(BaseModel):
     verdict: Literal["SAFE", "VIOLATION", "NEEDS_REVIEW"]
     confidence: float = Field(..., ge=0.0, le=1.0)
     policy_id: str | None = Field(default=None, max_length=32)
+    evidence_quote: str | None = Field(default=None, max_length=1000)
     rationale: str = Field(..., min_length=1, max_length=1000)
 
 
