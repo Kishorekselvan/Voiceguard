@@ -108,11 +108,30 @@ def validate_runtime_config(settings: Settings) -> None:
         if val.strip() in _INSECURE_PLACEHOLDER_TOKENS or len(val.strip()) < 16:
             raise ValueError(f"Production configuration rejects placeholder or weak {name}.")
 
+    tokens = {
+        "API_INGEST_TOKEN": settings.api_ingest_token.strip(),  # type: ignore[union-attr]
+        "API_REVIEWER_TOKEN": settings.api_reviewer_token.strip(),  # type: ignore[union-attr]
+        "API_WORKFLOW_TOKEN": settings.api_workflow_token.strip(),  # type: ignore[union-attr]
+    }
+    if len(set(tokens.values())) < len(tokens):
+        raise ValueError(
+            "Production configuration requires pairwise unique "
+            "API_INGEST_TOKEN, API_REVIEWER_TOKEN, and API_WORKFLOW_TOKEN."
+        )
+
     if "voiceguard:voiceguard@" in settings.database_url:
         raise ValueError("Production configuration rejects default development database credentials.")
 
     if settings.redis_required and not settings.redis_enabled:
         raise ValueError("Production configuration has REDIS_REQUIRED=true but REDIS_ENABLED=false.")
+
+    if settings.rate_limit_requests_per_minute > 0 and (
+        not settings.redis_enabled or not settings.rate_limit_fail_closed
+    ):
+        raise ValueError(
+            "Production configuration with rate limiting requires "
+            "REDIS_ENABLED=true and RATE_LIMIT_FAIL_CLOSED=true."
+        )
 
 
 @lru_cache(maxsize=1)

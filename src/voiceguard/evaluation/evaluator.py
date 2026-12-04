@@ -60,6 +60,7 @@ def validate_llm_result(
     llm_result: LLMReviewResult | None,
     transcript_text: str,
     evaluated_policy_ids: set[str],
+    policy_evidence_map: dict[str, list[str]] | None = None,
 ) -> tuple[LLMReviewResult | None, tuple[int, int, str] | None]:
     """Verify LLM policy ID, evidence quote, and non-truncated context against source event."""
     if llm_result is None or llm_result.payload is None:
@@ -144,6 +145,34 @@ def validate_llm_result(
                 None,
             )
         validated_span = (idx, idx + len(payload.evidence_quote), payload.evidence_quote)
+
+    if (
+        policy_evidence_map
+        and payload.policy_id
+        and payload.policy_id in policy_evidence_map
+        and payload.evidence_quote
+    ):
+        expected_quotes = policy_evidence_map[payload.policy_id]
+        q_lower = payload.evidence_quote.strip().lower()
+        if expected_quotes and not any(
+            (ev.lower() in q_lower or q_lower in ev.lower()) for ev in expected_quotes if ev.strip()
+        ):
+            logger.warning(
+                "Rejected LLM output where evidence_quote does not match policy_id findings",
+                extra={"extra_data": {"policy_id": payload.policy_id}},
+            )
+            return (
+                LLMReviewResult(
+                    ai_status=AIStatus.INCONCLUSIVE,
+                    model=llm_result.model,
+                    prompt_version=llm_result.prompt_version,
+                    raw_response=llm_result.raw_response,
+                    guard_status=llm_result.guard_status,
+                    context_truncated=llm_result.context_truncated,
+                    error=f"Evidence quote does not correspond to policy '{payload.policy_id}'",
+                ),
+                None,
+            )
 
     return llm_result, validated_span
 
@@ -264,205 +293,222 @@ def process_transcript_event(
     """Audit a single transcript event with short lock-free LLM execution and durable outbox."""
     started_perf = time.perf_counter()
     started_at = datetime.now(UTC)
+    max_generation_attempts = 3
 
-    # ── PHASE 1: Short transaction to claim/snapshot state and run deterministic engine ──
-    db_event = session.execute(
-        select(TranscriptEvent).where(TranscriptEvent.event_id == event_id)
-    ).scalar_one_or_none()
-    if db_event is None:
-        raise ValueError(f"TranscriptEvent '{event_id}' not found in database")
+    for gen_attempt in range(1, max_generation_attempts + 1):
+        # ── PHASE 1: Short transaction to claim/snapshot state and run deterministic engine ──
+        db_event = session.execute(
+            select(TranscriptEvent).where(TranscriptEvent.event_id == event_id)
+        ).scalar_one_or_none()
+        if db_event is None:
+            raise ValueError(f"TranscriptEvent '{event_id}' not found in database")
 
-    call_stmt = select(Call).where(Call.call_id == db_event.call_id)
-    if session.bind is not None and session.bind.dialect.name == "postgresql":
-        call_stmt = call_stmt.with_for_update()
-    call = session.execute(call_stmt).scalar_one()
+        call_stmt = select(Call).where(Call.call_id == db_event.call_id)
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            call_stmt = call_stmt.with_for_update()
+        call = session.execute(call_stmt).scalar_one()
 
-    if call.active_policy_version is None:
-        call.active_policy_version = bundle.bundle_version
-    pinned_version = call.active_policy_version
+        if call.active_policy_version is None:
+            call.active_policy_version = bundle.bundle_version
+        pinned_version = call.active_policy_version
 
-    existing_run = session.execute(
-        select(AuditRun).where(
-            AuditRun.event_id == db_event.event_id,
-            AuditRun.policy_bundle_version == pinned_version,
-        )
-    ).scalar_one_or_none()
-    if existing_run is not None:
-        if db_event.processing_status != "PROCESSED":
-            db_event.processing_status = "PROCESSED"
-            db_event.processed_at = datetime.now(UTC)
-            session.commit()
-        return existing_run
-
-    expected_seq = call.last_processed_sequence + 1
-    if db_event.sequence_number > expected_seq:
-        raise OutOfOrderEventError(
-            f"Out-of-order event '{db_event.event_id}' for call '{call.call_id}': "
-            f"got seq={db_event.sequence_number}, expected seq={expected_seq}"
-        )
-
-    try:
-        effective_bundle = load_bundle_for_version(session, pinned_version)
-    except (MissingPolicySnapshotError, PolicyImmutabilityError) as exc:
-        logger.error(
-            "Policy snapshot unavailable or corrupted; recording INCONCLUSIVE audit",
-            extra={"extra_data": {"call_id": call.call_id, "bundle_version": pinned_version, "error": str(exc)}},
-        )
-        completed_at = datetime.now(UTC)
-        inconclusive_run = AuditRun(
-            call_id=db_event.call_id,
-            event_id=db_event.event_id,
-            policy_bundle_version=pinned_version,
-            policy_versions_snapshot={},
-            audit_generation=call.audit_generation + 1,
-            deterministic_status=AuditStatus.INCONCLUSIVE.value,
-            ai_status=AIStatus.SKIPPED.value,
-            final_status=AuditStatus.INCONCLUSIVE.value,
-            latency_ms=round((time.perf_counter() - started_perf) * 1000.0, 3),
-            started_at=started_at,
-            completed_at=completed_at,
-        )
-        session.add(inconclusive_run)
-        session.flush()
-        session.add(
-            ProcessingFailure(
-                event_id=db_event.event_id,
-                call_id=db_event.call_id,
-                stage="POLICY_SNAPSHOT",
-                error_type=type(exc).__name__,
-                error_message=str(exc),
-                retry_count=0,
-                is_dead_letter=False,
-                payload={"bundle_version": pinned_version},
+        existing_run = session.execute(
+            select(AuditRun).where(
+                AuditRun.event_id == db_event.event_id,
+                AuditRun.policy_bundle_version == pinned_version,
             )
-        )
-        db_event.processing_status = "PROCESSED"
-        db_event.processed_at = completed_at
-        if db_event.sequence_number > call.last_processed_sequence:
-            call.last_processed_sequence = db_event.sequence_number
-        call.audit_generation += 1
-        all_run_statuses = list(
-            session.execute(select(AuditRun.final_status).where(AuditRun.call_id == call.call_id)).scalars()
-        )
-        call.status = _compute_call_status(all_run_statuses)
-        call.updated_at = completed_at
-        _enqueue_audit_result_outbox(session, inconclusive_run, settings)
-        session.commit()
-        return inconclusive_run
+        ).scalar_one_or_none()
+        if existing_run is not None:
+            if db_event.processing_status != "PROCESSED":
+                db_event.processing_status = "PROCESSED"
+                db_event.processed_at = datetime.now(UTC)
+                session.commit()
+            return existing_run
 
-    prior_rows = (
-        session.execute(
-            select(TranscriptEvent)
-            .where(
-                TranscriptEvent.call_id == db_event.call_id,
-                TranscriptEvent.sequence_number < db_event.sequence_number,
-            )
-            .order_by(TranscriptEvent.sequence_number.asc())
-        )
-        .scalars()
-        .all()
-    )
-    history = [
-        TranscriptTurn(
-            event_id=row.event_id,
-            call_id=row.call_id,
-            sequence_number=row.sequence_number,
-            speaker=Speaker(row.speaker),
-            text=row.text,
-            timestamp=row.event_timestamp,
-            metadata=row.metadata_json or {},
-        )
-        for row in prior_rows
-    ]
-    current_turn = TranscriptTurn(
-        event_id=db_event.event_id,
-        call_id=db_event.call_id,
-        sequence_number=db_event.sequence_number,
-        speaker=Speaker(db_event.speaker),
-        text=db_event.text,
-        timestamp=db_event.event_timestamp,
-        metadata=db_event.metadata_json or {},
-    )
-    workflow_events = _load_trusted_workflow_events(session, db_event.call_id)
-    det_result = evaluate_event_deterministically(
-        current_turn, history, effective_bundle, workflow_events=workflow_events
-    )
-    claimed_generation = call.audit_generation
-    # Commit pinned policy version and RELEASE Call row lock before any external LLM HTTP I/O!
-    session.commit()
-
-    # ── PHASE 2: External LLM / Llama Guard inference OUTSIDE any database transaction/lock ──
-    llm_result: LLMReviewResult | None = None
-    validated_llm_span: tuple[int, int, str] | None = None
-    if det_result.needs_ai_review and settings.ai_enabled:
-        client = llm_client or OllamaAuditClient(settings)
-        flagged_ids = sorted({f.policy_id for f in det_result.findings})
-        flagged_spans = [(f.start_offset, f.end_offset) for f in det_result.findings]
-        evidence_snippets = [f.evidence_text for f in det_result.findings]
-        raw_llm = client.evaluate_ambiguous_turn(
-            speaker=current_turn.speaker.value,
-            text=current_turn.text,
-            flagged_policies=flagged_ids,
-            event_id=current_turn.event_id,
-            flagged_spans=flagged_spans,
-            evidence_snippets=evidence_snippets,
-        )
-        llm_result, validated_llm_span = validate_llm_result(
-            raw_llm,
-            current_turn.text,
-            set(flagged_ids) if flagged_ids else set(det_result.policy_versions.keys()),
-        )
-    elif not settings.ai_enabled:
-        llm_result = LLMReviewResult(
-            ai_status=AIStatus.DISABLED,
-            model=None,
-            prompt_version=settings.ai_prompt_version,
-        )
-    else:
-        llm_result = LLMReviewResult(
-            ai_status=AIStatus.SKIPPED,
-            model=None,
-            prompt_version=settings.ai_prompt_version,
-        )
-
-    final_status, ai_status = aggregate_decision(
-        det_result, llm_result, guard_enabled=settings.ollama_guard_enabled
-    )
-
-    # ── PHASE 3: Short transaction with optimistic generation guard + atomic AuditResultOutbox ──
-    call_stmt_final = select(Call).where(Call.call_id == db_event.call_id)
-    if session.bind is not None and session.bind.dialect.name == "postgresql":
-        call_stmt_final = call_stmt_final.with_for_update()
-    call_final = session.execute(call_stmt_final).scalar_one()
-
-    existing_after = session.execute(
-        select(AuditRun).where(
-            AuditRun.event_id == db_event.event_id,
-            AuditRun.policy_bundle_version == effective_bundle.bundle_version,
-        )
-    ).scalar_one_or_none()
-    if existing_after is not None:
-        return existing_after
-
-    # Optimistic concurrency protection: stale worker cannot overwrite newer generation
-    if call_final.audit_generation != claimed_generation:
-        logger.warning(
-            "Stale audit generation detected; checking latest audit state",
-            extra={
-                "extra_data": {
-                    "call_id": call_final.call_id,
-                    "event_id": db_event.event_id,
-                    "claimed_generation": claimed_generation,
-                    "current_generation": call_final.audit_generation,
-                }
-            },
-        )
-        if call_final.last_processed_sequence >= db_event.sequence_number:
-            # Another worker superseded or completed this sequence; never overwrite
+        expected_seq = call.last_processed_sequence + 1
+        if db_event.sequence_number > expected_seq:
             raise OutOfOrderEventError(
-                f"Stale audit generation {claimed_generation} != {call_final.audit_generation} "
-                f"for {db_event.event_id}"
+                f"Out-of-order event '{db_event.event_id}' for call '{call.call_id}': "
+                f"got seq={db_event.sequence_number}, expected seq={expected_seq}"
             )
+
+        try:
+            effective_bundle = load_bundle_for_version(session, pinned_version)
+        except (MissingPolicySnapshotError, PolicyImmutabilityError) as exc:
+            logger.error(
+                "Policy snapshot unavailable or corrupted; recording INCONCLUSIVE audit",
+                extra={
+                    "extra_data": {"call_id": call.call_id, "bundle_version": pinned_version, "error": str(exc)}
+                },
+            )
+            completed_at = datetime.now(UTC)
+            inconclusive_run = AuditRun(
+                call_id=db_event.call_id,
+                event_id=db_event.event_id,
+                policy_bundle_version=pinned_version,
+                policy_versions_snapshot={},
+                audit_generation=call.audit_generation + 1,
+                deterministic_status=AuditStatus.INCONCLUSIVE.value,
+                ai_status=AIStatus.SKIPPED.value,
+                final_status=AuditStatus.INCONCLUSIVE.value,
+                latency_ms=round((time.perf_counter() - started_perf) * 1000.0, 3),
+                started_at=started_at,
+                completed_at=completed_at,
+            )
+            session.add(inconclusive_run)
+            session.flush()
+            session.add(
+                ProcessingFailure(
+                    event_id=db_event.event_id,
+                    call_id=db_event.call_id,
+                    stage="POLICY_SNAPSHOT",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    retry_count=0,
+                    is_dead_letter=False,
+                    payload={"bundle_version": pinned_version},
+                )
+            )
+            db_event.processing_status = "PROCESSED"
+            db_event.processed_at = completed_at
+            if db_event.sequence_number > call.last_processed_sequence:
+                call.last_processed_sequence = db_event.sequence_number
+            call.audit_generation += 1
+            all_run_statuses = list(
+                session.execute(select(AuditRun.final_status).where(AuditRun.call_id == call.call_id)).scalars()
+            )
+            call.status = _compute_call_status(all_run_statuses)
+            call.updated_at = completed_at
+            _enqueue_audit_result_outbox(session, inconclusive_run, settings)
+            session.commit()
+            return inconclusive_run
+
+        prior_rows = (
+            session.execute(
+                select(TranscriptEvent)
+                .where(
+                    TranscriptEvent.call_id == db_event.call_id,
+                    TranscriptEvent.sequence_number < db_event.sequence_number,
+                )
+                .order_by(TranscriptEvent.sequence_number.asc())
+            )
+            .scalars()
+            .all()
+        )
+        history = [
+            TranscriptTurn(
+                event_id=row.event_id,
+                call_id=row.call_id,
+                sequence_number=row.sequence_number,
+                speaker=Speaker(row.speaker),
+                text=row.text,
+                timestamp=row.event_timestamp,
+                metadata=row.metadata_json or {},
+            )
+            for row in prior_rows
+        ]
+        current_turn = TranscriptTurn(
+            event_id=db_event.event_id,
+            call_id=db_event.call_id,
+            sequence_number=db_event.sequence_number,
+            speaker=Speaker(db_event.speaker),
+            text=db_event.text,
+            timestamp=db_event.event_timestamp,
+            metadata=db_event.metadata_json or {},
+        )
+        workflow_events = _load_trusted_workflow_events(session, db_event.call_id)
+        det_result = evaluate_event_deterministically(
+            current_turn, history, effective_bundle, workflow_events=workflow_events
+        )
+        claimed_generation = call.audit_generation
+        # Commit pinned policy version and RELEASE Call row lock before any external LLM HTTP I/O!
+        session.commit()
+
+        # ── PHASE 2: External LLM / Llama Guard inference OUTSIDE any database transaction/lock ──
+        llm_result: LLMReviewResult | None = None
+        validated_llm_span: tuple[int, int, str] | None = None
+        if det_result.needs_ai_review and settings.ai_enabled:
+            client = llm_client or OllamaAuditClient(settings)
+            flagged_ids = sorted({f.policy_id for f in det_result.findings})
+            flagged_spans = [(f.start_offset, f.end_offset) for f in det_result.findings]
+            evidence_snippets = [f.evidence_text for f in det_result.findings]
+            raw_llm = client.evaluate_ambiguous_turn(
+                speaker=current_turn.speaker.value,
+                text=current_turn.text,
+                flagged_policies=flagged_ids,
+                event_id=current_turn.event_id,
+                flagged_spans=flagged_spans,
+                evidence_snippets=evidence_snippets,
+            )
+            policy_evidence_map: dict[str, list[str]] = {}
+            for f in det_result.findings:
+                policy_evidence_map.setdefault(f.policy_id, []).append(f.evidence_text)
+            llm_result, validated_llm_span = validate_llm_result(
+                raw_llm,
+                current_turn.text,
+                set(flagged_ids) if flagged_ids else set(det_result.policy_versions.keys()),
+                policy_evidence_map=policy_evidence_map or None,
+            )
+        elif not settings.ai_enabled:
+            llm_result = LLMReviewResult(
+                ai_status=AIStatus.DISABLED,
+                model=None,
+                prompt_version=settings.ai_prompt_version,
+            )
+        else:
+            llm_result = LLMReviewResult(
+                ai_status=AIStatus.SKIPPED,
+                model=None,
+                prompt_version=settings.ai_prompt_version,
+            )
+
+        final_status, ai_status = aggregate_decision(
+            det_result, llm_result, guard_enabled=settings.ollama_guard_enabled
+        )
+
+        # ── PHASE 3: Short transaction with optimistic generation guard + atomic AuditResultOutbox ──
+        session.expire_all()
+        call_stmt_final = select(Call).where(Call.call_id == db_event.call_id)
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            call_stmt_final = call_stmt_final.with_for_update()
+        call_final = session.execute(call_stmt_final).scalar_one()
+
+        existing_after = session.execute(
+            select(AuditRun).where(
+                AuditRun.event_id == db_event.event_id,
+                AuditRun.policy_bundle_version == effective_bundle.bundle_version,
+            )
+        ).scalar_one_or_none()
+        if existing_after is not None:
+            return existing_after
+
+        # Optimistic concurrency protection: stale worker or mid-inference workflow update cannot persist
+        if call_final.audit_generation != claimed_generation:
+            logger.warning(
+                "Stale audit/workflow generation detected in Phase 3; recomputing or rejecting",
+                extra={
+                    "extra_data": {
+                        "call_id": call_final.call_id,
+                        "event_id": db_event.event_id,
+                        "claimed_generation": claimed_generation,
+                        "current_generation": call_final.audit_generation,
+                        "attempt": gen_attempt,
+                    }
+                },
+            )
+            if (
+                call_final.last_processed_sequence >= db_event.sequence_number
+                or gen_attempt >= max_generation_attempts
+            ):
+                session.rollback()
+                raise OutOfOrderEventError(
+                    f"Stale audit generation {claimed_generation} != {call_final.audit_generation} "
+                    f"for {db_event.event_id}"
+                )
+            session.rollback()
+            continue
+
+        break
 
     completed_at = datetime.now(UTC)
     latency_ms = round((time.perf_counter() - started_perf) * 1000.0, 3)

@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from confluent_kafka import Consumer, KafkaError, Producer
+from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from voiceguard.observability.logging import get_logger
@@ -21,6 +21,8 @@ class BrokerMessage:
     raw_handle: Any = None
     raw_bytes: bytes | None = None
     decode_error: str | None = None
+    partition: int = 0
+    offset: int = 0
 
 
 class MessageProducer(Protocol):
@@ -35,6 +37,8 @@ class MessageConsumer(Protocol):
     def poll_message(self, timeout_seconds: float = 1.0) -> BrokerMessage | None: ...
 
     def commit_message(self, message: BrokerMessage) -> None: ...
+
+    def seek_message(self, message: BrokerMessage) -> None: ...
 
     def close(self) -> None: ...
 
@@ -127,6 +131,8 @@ class ConfluentKafkaConsumer:
             raise RuntimeError(f"Kafka consumer error: {msg.error()}")
         raw_val = msg.value()
         raw_key = msg.key().decode("utf-8", errors="replace") if msg.key() else None
+        msg_partition = int(msg.partition())
+        msg_offset = int(msg.offset())
         if not raw_val:
             return BrokerMessage(
                 topic=msg.topic(),
@@ -135,6 +141,8 @@ class ConfluentKafkaConsumer:
                 raw_handle=msg,
                 raw_bytes=raw_val,
                 decode_error="Empty message payload",
+                partition=msg_partition,
+                offset=msg_offset,
             )
         try:
             parsed = json.loads(raw_val.decode("utf-8"))
@@ -146,6 +154,8 @@ class ConfluentKafkaConsumer:
                     raw_handle=msg,
                     raw_bytes=raw_val,
                     decode_error=f"Expected JSON object, got {type(parsed).__name__}",
+                    partition=msg_partition,
+                    offset=msg_offset,
                 )
         except Exception as exc:  # noqa: BLE001
             return BrokerMessage(
@@ -155,6 +165,8 @@ class ConfluentKafkaConsumer:
                 raw_handle=msg,
                 raw_bytes=raw_val,
                 decode_error=f"Malformed JSON payload: {exc}",
+                partition=msg_partition,
+                offset=msg_offset,
             )
 
         return BrokerMessage(
@@ -163,11 +175,16 @@ class ConfluentKafkaConsumer:
             value=parsed,
             raw_handle=msg,
             raw_bytes=raw_val,
+            partition=msg_partition,
+            offset=msg_offset,
         )
 
     def commit_message(self, message: BrokerMessage) -> None:
         if message.raw_handle is not None:
             self._consumer.commit(message=message.raw_handle, asynchronous=False)
+
+    def seek_message(self, message: BrokerMessage) -> None:
+        self._consumer.seek(TopicPartition(message.topic, message.partition, message.offset))
 
     def close(self) -> None:
         self._consumer.close()
@@ -182,16 +199,26 @@ class InMemoryBroker(MessageProducer, MessageConsumer):
         self.fail_next_publishes: int = 0
         self.fail_topics: set[str] = set()
         self.committed_messages: list[BrokerMessage] = []
+        self._next_offsets: dict[tuple[str, int], int] = defaultdict(int)
+        self.committed_offsets: dict[tuple[str, int], int] = {}
 
-    def publish(self, topic: str, key: str, value: dict[str, Any]) -> None:
+    def publish(self, topic: str, key: str, value: dict[str, Any], partition: int = 0) -> None:
         if topic in self.fail_topics:
             raise RuntimeError(f"Simulated broker failure for topic '{topic}'")
         if self.fail_next_publishes > 0:
             self.fail_next_publishes -= 1
             raise RuntimeError("Simulated Kafka broker outage")
-        self.topics[topic].append(BrokerMessage(topic=topic, key=key, value=dict(value)))
+        offset = self._next_offsets[(topic, partition)]
+        self._next_offsets[(topic, partition)] = offset + 1
+        self.topics[topic].append(
+            BrokerMessage(topic=topic, key=key, value=dict(value), partition=partition, offset=offset)
+        )
 
-    def publish_raw(self, topic: str, key: str | None, raw_bytes: bytes, decode_error: str | None = None) -> None:
+    def publish_raw(
+        self, topic: str, key: str | None, raw_bytes: bytes, decode_error: str | None = None, partition: int = 0
+    ) -> None:
+        offset = self._next_offsets[(topic, partition)]
+        self._next_offsets[(topic, partition)] = offset + 1
         self.topics[topic].append(
             BrokerMessage(
                 topic=topic,
@@ -199,6 +226,8 @@ class InMemoryBroker(MessageProducer, MessageConsumer):
                 value=None,
                 raw_bytes=raw_bytes,
                 decode_error=decode_error,
+                partition=partition,
+                offset=offset,
             )
         )
 
@@ -211,6 +240,10 @@ class InMemoryBroker(MessageProducer, MessageConsumer):
 
     def commit_message(self, message: BrokerMessage) -> None:
         self.committed_messages.append(message)
+        self.committed_offsets[(message.topic, message.partition)] = message.offset + 1
+
+    def seek_message(self, message: BrokerMessage) -> None:
+        self.topics[message.topic].appendleft(message)
 
     def close(self) -> None:
         return None

@@ -22,6 +22,10 @@ class EvaluationMetrics:
     f1_score: float
     false_positive_rate: float
     false_negative_rate: float
+    policy_precision: float = 0.0
+    policy_recall: float = 0.0
+    policy_f1_score: float = 0.0
+    per_policy_counts: dict[str, dict[str, int]] | None = None
 
 
 def evaluate_adapter_ground_truth(
@@ -35,6 +39,8 @@ def evaluate_adapter_ground_truth(
     `unmapped_records` rather than being miscounted as compliant ground truth.
     """
     tp = fp = tn = fn = 0
+    pol_tp = pol_fp = pol_fn = 0
+    per_policy: dict[str, dict[str, int]] = {}
     evaluated = 0
     unmapped = 0
 
@@ -86,11 +92,25 @@ def evaluate_adapter_ground_truth(
         else:
             tn += 1
 
+        # Policy-level micro-averaged TP/FP/FN
+        for pid in expected_policies & detected_policies:
+            pol_tp += 1
+            per_policy.setdefault(pid, {"tp": 0, "fp": 0, "fn": 0})["tp"] += 1
+        for pid in detected_policies - expected_policies:
+            pol_fp += 1
+            per_policy.setdefault(pid, {"tp": 0, "fp": 0, "fn": 0})["fp"] += 1
+        for pid in expected_policies - detected_policies:
+            pol_fn += 1
+            per_policy.setdefault(pid, {"tp": 0, "fp": 0, "fn": 0})["fn"] += 1
+
     precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else 0.0
     recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else 0.0
     f1 = round((2 * precision * recall) / (precision + recall), 4) if (precision + recall) > 0 else 0.0
     fpr = round(fp / (fp + tn), 4) if (fp + tn) > 0 else 0.0
     fnr = round(fn / (fn + tp), 4) if (fn + tp) > 0 else 0.0
+    p_prec = round(pol_tp / (pol_tp + pol_fp), 4) if (pol_tp + pol_fp) > 0 else 0.0
+    p_rec = round(pol_tp / (pol_tp + pol_fn), 4) if (pol_tp + pol_fn) > 0 else 0.0
+    p_f1 = round((2 * p_prec * p_rec) / (p_prec + p_rec), 4) if (p_prec + p_rec) > 0 else 0.0
 
     return EvaluationMetrics(
         evaluated_records=evaluated,
@@ -104,4 +124,8 @@ def evaluate_adapter_ground_truth(
         f1_score=f1,
         false_positive_rate=fpr,
         false_negative_rate=fnr,
+        policy_precision=p_prec,
+        policy_recall=p_rec,
+        policy_f1_score=p_f1,
+        per_policy_counts=per_policy,
     )

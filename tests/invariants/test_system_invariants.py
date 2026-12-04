@@ -308,23 +308,26 @@ def test_dlq_routing_after_exhausted_retries(
     session_factory, policy_bundle: PolicyBundle, settings: Settings
 ) -> None:
     """Unrecoverable message failures exhaust bounded retries and land on DLQ."""
-    broker = InMemoryBroker(subscribe_topics=[settings.kafka_topic_call_events, settings.kafka_topic_retry])
+    fast_settings = settings.model_copy(update={"kafka_retry_backoff_ms": 10, "kafka_retry_max_backoff_ms": 30})
+    broker = InMemoryBroker(
+        subscribe_topics=[fast_settings.kafka_topic_call_events, fast_settings.kafka_topic_retry]
+    )
     with session_factory() as session:
         ingest_transcript_event(
             session,
             _ev("dlq-e1", "dlq-call-1", 1, Speaker.AGENT, "Hello."),
-            settings,
+            fast_settings,
         )
 
     broker.publish(
-        settings.kafka_topic_call_events,
+        fast_settings.kafka_topic_call_events,
         "dlq-call-1",
         {"event_id": "dlq-e1", "call_id": "dlq-call-1", "force_error": "boom", "retry_attempt": 0},
     )
-    stats = drain_broker_messages(session_factory, broker, broker, policy_bundle, settings)
-    assert stats["RETRIED"] == settings.kafka_max_retries
+    stats = drain_broker_messages(session_factory, broker, broker, policy_bundle, fast_settings)
+    assert stats["RETRIED"] == fast_settings.kafka_max_retries
     assert stats["DLQ"] == 1
-    assert len(broker.topics[settings.kafka_topic_dlq]) == 1
+    assert len(broker.topics[fast_settings.kafka_topic_dlq]) == 1
 
     with session_factory() as session:
         ev = session.execute(select(TranscriptEvent).where(TranscriptEvent.event_id == "dlq-e1")).scalar_one()

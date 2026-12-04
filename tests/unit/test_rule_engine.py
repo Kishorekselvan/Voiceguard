@@ -160,7 +160,13 @@ def test_p03_verification_state_machine_all_scenarios(policy_bundle: PolicyBundl
     assert res_spoof.status == AuditStatus.NEEDS_REVIEW
 
     # 3. Trusted workflow verification confirmation after challenge -> COMPLIANT
-    wf_ok = _wf("wf-ok-1", WorkflowEventType.VERIFICATION_CONFIRMED, offset_sec=5, gen=1)
+    wf_ok = _wf(
+        "wf-ok-1",
+        WorkflowEventType.VERIFICATION_CONFIRMED,
+        offset_sec=5,
+        gen=1,
+        session_id="call-rule-test:gen-1",
+    )
     res_ok = evaluate_event_deterministically(
         _turn(3, Speaker.AGENT, "Your loan amount is 85000."),
         [t1, _turn(2, Speaker.CUSTOMER, "My date of birth is 14 May 1994.")],

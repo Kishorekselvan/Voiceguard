@@ -92,15 +92,15 @@ def require_reviewer_auth(request: Request) -> str:
 
 
 def require_workflow_auth(request: Request) -> str:
-    """Require authenticated workflow-engine or reviewer credentials for trusted state transitions."""
+    """Require dedicated workflow-engine credentials for operational state transitions."""
     settings = request.app.state.settings
     if not settings.auth_enabled:
         return "auth_disabled"
 
-    if not settings.api_workflow_token and not settings.api_reviewer_token:
+    if not settings.api_workflow_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication is enabled but workflow/reviewer API tokens are not configured.",
+            detail="Authentication is enabled but workflow API token is not configured.",
         )
 
     token = _extract_token(request)
@@ -113,12 +113,18 @@ def require_workflow_auth(request: Request) -> str:
     if _matches_token(token, settings.api_workflow_token):
         return "workflow"
     if _matches_token(token, settings.api_reviewer_token):
-        return "reviewer"
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Dedicated workflow credentials required; "
+                "reviewer tokens cannot assert operational workflow events."
+            ),
+        )
     if _matches_token(token, settings.api_ingest_token):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                "Workflow or reviewer credentials required; "
+                "Dedicated workflow credentials required; "
                 "transcript ingest callers cannot assert trusted workflow states."
             ),
         )

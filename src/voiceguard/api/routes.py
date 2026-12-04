@@ -277,8 +277,14 @@ def submit_workflow_event(
     role: str = Depends(require_workflow_auth),
 ) -> WorkflowEventAck:
     _enforce_rate_limit(request)
+    authenticated_payload = payload.model_copy(
+        update={
+            "actor_id": f"{role}:{payload.actor_id}",
+            "provenance": f"authenticated:{role}",
+        }
+    )
     try:
-        return ingest_workflow_event(db, call_id, payload, actor_role=role)
+        return ingest_workflow_event(db, call_id, authenticated_payload, actor_role=role)
     except CallNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (DuplicateConflictError, InvalidWorkflowTransitionError) as exc:
@@ -296,6 +302,8 @@ def resolve_reviews(
         return resolve_call_reviews(db, call_id, payload, actor_id=role)
     except CallNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except InvalidWorkflowTransitionError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 def _build_call_summary(db: Session, call: Call) -> CallSummaryOut:

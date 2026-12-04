@@ -142,6 +142,8 @@ def test_1_2_15_20_workflow_trust_boundaries_agent_consistency_and_metadata_limi
             "actor_id": "spoof",
             "provenance": "untrusted",
             "occurred_at": "2026-12-04T10:00:02Z",
+            "verification_session_id": "sp-call:gen-1",
+            "verification_generation": 1,
         }
         assert (
             client.post("/api/v1/calls/sp-call/workflow-events", json=wf_body, headers=ingest_h).status_code == 403
@@ -241,6 +243,8 @@ def test_3_verification_session_lifecycle_and_invalid_transitions() -> None:
         actor_id="kyc",
         provenance="p",
         occurred_at=base + timedelta(seconds=1),
+        verification_session_id="reg-call:gen-1",
+        verification_generation=1,
     )
     ctx_fail = compute_verification_context(
         [t1], "reg-call", workflow_events=[wf_fail, wf_ok], as_of=base + timedelta(seconds=5)
@@ -488,7 +492,7 @@ def test_16_17_18_logging_readiness_prod_config_and_sqlite_memory_startup() -> N
     clean = sanitize_log_payload(
         {"items": [{"token": "secret123"}, "Card 4111 1111 1111 1111", ("PAN ABCDE1234F",)]}
     )
-    assert clean["items"][0]["token"] == "[REDACTED_TRANSCRIPT]"
+    assert clean["items"][0]["token"] == "[REDACTED]"
     assert "[REDACTED_CARD]" in clean["items"][1]
     assert "[REDACTED_PAN]" in clean["items"][2][0]
 

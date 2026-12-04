@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -111,26 +112,27 @@ class IngestResult:
     created: bool
 
 
-def _is_agent_authorized_for_call(session: Session, call: Call, incoming_agent_id: str) -> bool:
-    if call.agent_id == incoming_agent_id:
-        return True
-    transfers = (
-        session.execute(
-            select(WorkflowEvent).where(
-                WorkflowEvent.call_id == call.call_id,
-                WorkflowEvent.event_type == WorkflowEventType.AGENT_TRANSFER.value,
-            )
+def resolve_active_authorized_agent(session: Session, call: Call) -> str:
+    """Resolve the single currently active authorized agent for a call (revoking prior agents on transfer)."""
+    latest_transfer = session.execute(
+        select(WorkflowEvent)
+        .where(
+            WorkflowEvent.call_id == call.call_id,
+            WorkflowEvent.event_type == WorkflowEventType.AGENT_TRANSFER.value,
+            WorkflowEvent.actor_role.in_(("workflow", "reviewer")),
         )
-        .scalars()
-        .all()
-    )
-    for tr in transfers:
-        if (
-            tr.actor_role in ("workflow", "reviewer")
-            and (tr.payload or {}).get("target_agent_id") == incoming_agent_id
-        ):
-            return True
-    return False
+        .order_by(WorkflowEvent.occurred_at.desc(), WorkflowEvent.workflow_event_id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if latest_transfer is not None:
+        target = (latest_transfer.payload or {}).get("target_agent_id")
+        if isinstance(target, str) and target.strip():
+            return target.strip()
+    return call.agent_id
+
+
+def _is_agent_authorized_for_call(session: Session, call: Call, incoming_agent_id: str) -> bool:
+    return resolve_active_authorized_agent(session, call) == incoming_agent_id
 
 
 def ingest_transcript_event(
@@ -391,6 +393,25 @@ def ingest_workflow_event(
     if call is None:
         raise CallNotFoundError(f"Call '{call_id}' not found")
 
+    # Repeat duplicate check AFTER acquiring the Call lock to close concurrent TOCTOU windows
+    existing_locked = session.execute(
+        select(WorkflowEvent).where(WorkflowEvent.external_event_id == wf_in.external_event_id)
+    ).scalar_one_or_none()
+    if existing_locked is not None:
+        if existing_locked.payload_hash != payload_hash or existing_locked.call_id != call_id:
+            raise DuplicateConflictError(
+                f"Conflicting workflow event payload for external_event_id '{wf_in.external_event_id}'"
+            )
+        return WorkflowEventAck(
+            workflow_event_id=existing_locked.workflow_event_id,
+            external_event_id=existing_locked.external_event_id,
+            call_id=existing_locked.call_id,
+            event_type=WorkflowEventType(existing_locked.event_type),
+            verification_session_id=existing_locked.verification_session_id,
+            verification_generation=existing_locked.verification_generation,
+            duplicate=True,
+        )
+
     if wf_in.event_type == WorkflowEventType.AGENT_TRANSFER:
         if not wf_in.target_agent_id or not wf_in.target_agent_id.strip():
             raise InvalidWorkflowTransitionError("AGENT_TRANSFER requires a non-empty target_agent_id")
@@ -448,6 +469,19 @@ def ingest_workflow_event(
                 raise InvalidWorkflowTransitionError(
                     f"Cannot confirm verification from state '{ver_ctx.state.value}'; challenge required first"
                 )
+            if not wf_in.verification_session_id or wf_in.verification_generation is None:
+                raise InvalidWorkflowTransitionError(
+                    "VERIFICATION_CONFIRMED requires verification_session_id and verification_generation"
+                )
+            if (
+                wf_in.verification_generation != ver_ctx.generation
+                or wf_in.verification_session_id != ver_ctx.session_id
+            ):
+                raise InvalidWorkflowTransitionError(
+                    f"Verification session/generation mismatch: "
+                    f"expected ({ver_ctx.session_id}, gen={ver_ctx.generation}), "
+                    f"got ({wf_in.verification_session_id}, gen={wf_in.verification_generation})"
+                )
         elif wf_in.event_type == WorkflowEventType.VERIFICATION_FAILED:
             if ver_ctx.state not in (
                 VerificationState.CHALLENGE_ISSUED,
@@ -456,6 +490,29 @@ def ingest_workflow_event(
             ):
                 raise InvalidWorkflowTransitionError(
                     f"Cannot fail verification from state '{ver_ctx.state.value}'"
+                )
+            if ver_ctx.generation > 0 and (
+                wf_in.verification_session_id != ver_ctx.session_id
+                or wf_in.verification_generation != ver_ctx.generation
+            ):
+                raise InvalidWorkflowTransitionError(
+                    f"VERIFICATION_FAILED mismatch: expected ({ver_ctx.session_id}, gen={ver_ctx.generation})"
+                )
+        elif wf_in.event_type == WorkflowEventType.VERIFICATION_EXPIRED:
+            if ver_ctx.state not in (
+                VerificationState.CHALLENGE_ISSUED,
+                VerificationState.RESPONSE_RECEIVED,
+                VerificationState.VERIFICATION_CONFIRMED,
+            ):
+                raise InvalidWorkflowTransitionError(
+                    f"Cannot expire verification from state '{ver_ctx.state.value}'"
+                )
+            if (
+                wf_in.verification_session_id != ver_ctx.session_id
+                or wf_in.verification_generation != ver_ctx.generation
+            ):
+                raise InvalidWorkflowTransitionError(
+                    f"VERIFICATION_EXPIRED mismatch: expected ({ver_ctx.session_id}, gen={ver_ctx.generation})"
                 )
 
     if wf_in.event_type in (
@@ -477,12 +534,13 @@ def ingest_workflow_event(
             )
         )
         esc_state = compute_escalation_state(
-            prior_turns[:-1] if prior_turns else [],
+            prior_turns,
             dummy_curr,
             request_markers=[
                 r"(?i)\b(?:speak\s+to\s+(?:a|your)\s+(?:supervisor|manager)|escalate\s+this|grievance\s+officer|unauthorized\s+transaction|fraud)\b"
             ],
             workflow_events=prior_wfs,
+            as_of=wf_in.occurred_at,
         )
         if wf_in.event_type == WorkflowEventType.HANDOVER_INITIATED and esc_state not in (
             EscalationState.REQUESTED,
@@ -496,6 +554,12 @@ def ingest_workflow_event(
             EscalationState.ACCEPTED,
         ):
             raise InvalidWorkflowTransitionError(f"Cannot complete handover from state '{esc_state.value}'")
+        if wf_in.event_type == WorkflowEventType.HANDOVER_FAILED and esc_state not in (
+            EscalationState.REQUESTED,
+            EscalationState.INITIATED,
+            EscalationState.ACCEPTED,
+        ):
+            raise InvalidWorkflowTransitionError(f"Cannot fail handover from state '{esc_state.value}'")
 
     record = WorkflowEvent(
         external_event_id=wf_in.external_event_id,
@@ -509,15 +573,47 @@ def ingest_workflow_event(
         actor_id=wf_in.actor_id,
         provenance=wf_in.provenance,
         payload_hash=payload_hash,
-        payload={**wf_in.details, **({"target_agent_id": wf_in.target_agent_id} if wf_in.target_agent_id else {})},
+        payload={
+            **wf_in.details,
+            **(
+                {"source_agent_id": call.agent_id, "target_agent_id": wf_in.target_agent_id.strip()}
+                if wf_in.event_type == WorkflowEventType.AGENT_TRANSFER and wf_in.target_agent_id
+                else ({"target_agent_id": wf_in.target_agent_id} if wf_in.target_agent_id else {})
+            ),
+        },
         occurred_at=wf_in.occurred_at,
     )
     session.add(record)
     if wf_in.event_type == WorkflowEventType.AGENT_TRANSFER and wf_in.target_agent_id:
         call.agent_id = wf_in.target_agent_id.strip()
-        call.updated_at = datetime.now(UTC)
+    call.audit_generation += 1
+    call.updated_at = datetime.now(UTC)
 
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        race_existing = session.execute(
+            select(WorkflowEvent).where(WorkflowEvent.external_event_id == wf_in.external_event_id)
+        ).scalar_one_or_none()
+        if race_existing is not None:
+            if race_existing.payload_hash != payload_hash or race_existing.call_id != call_id:
+                raise DuplicateConflictError(
+                    f"Conflicting workflow event payload for external_event_id '{wf_in.external_event_id}'"
+                ) from exc
+            return WorkflowEventAck(
+                workflow_event_id=race_existing.workflow_event_id,
+                external_event_id=race_existing.external_event_id,
+                call_id=race_existing.call_id,
+                event_type=WorkflowEventType(race_existing.event_type),
+                verification_session_id=race_existing.verification_session_id,
+                verification_generation=race_existing.verification_generation,
+                duplicate=True,
+            )
+        raise DuplicateConflictError(
+            f"Integrity conflict while ingesting workflow event '{wf_in.external_event_id}': {exc.orig}"
+        ) from exc
+
     return WorkflowEventAck(
         workflow_event_id=record.workflow_event_id,
         external_event_id=record.external_event_id,
@@ -535,44 +631,93 @@ def resolve_call_reviews(
     resolution: ReviewResolutionIn,
     actor_id: str = "reviewer",
 ) -> dict[str, object]:
-    """Explicitly resolve NEEDS_REVIEW / INCONCLUSIVE findings on a call via reviewer authorization."""
+    """Explicitly resolve targeted (or all pending) NEEDS_REVIEW / INCONCLUSIVE findings."""
     call = session.get(Call, call_id)
     if call is None:
         raise CallNotFoundError(f"Call '{call_id}' not found")
 
-    violations = (
-        session.execute(
-            select(Violation).where(
-                Violation.call_id == call_id,
-                Violation.status.in_([ViolationStatus.NEEDS_REVIEW.value, ViolationStatus.INCONCLUSIVE.value]),
-            )
-        )
-        .scalars()
-        .all()
+    target_ids: list[str] = []
+    if resolution.violation_id:
+        target_ids.append(resolution.violation_id)
+    if resolution.violation_ids:
+        target_ids.extend(resolution.violation_ids)
+    target_ids = list(dict.fromkeys(target_ids))
+
+    stmt = select(Violation).where(
+        Violation.call_id == call_id,
+        Violation.status.in_([ViolationStatus.NEEDS_REVIEW.value, ViolationStatus.INCONCLUSIVE.value]),
     )
+    if target_ids:
+        stmt = stmt.where(Violation.violation_id.in_(target_ids))
+
+    violations = session.execute(stmt).scalars().all()
+    if target_ids and len(violations) != len(target_ids):
+        found_ids = {v.violation_id for v in violations}
+        missing_ids = [vid for vid in target_ids if vid not in found_ids]
+        raise InvalidWorkflowTransitionError(
+            f"Requested violation_id(s) not found or not pending review on call '{call_id}': {missing_ids}"
+        )
+
+    now = datetime.now(UTC)
+    audit_actions: list[dict[str, object]] = []
+    affected_run_ids: set[str] = set()
     for v in violations:
+        prev_state = v.status
         v.status = resolution.outcome.value
         v.rationale = f"{v.rationale} | Reviewer resolution ({actor_id}): {resolution.rationale}"
-
-    runs = (
-        session.execute(
-            select(AuditRun).where(
-                AuditRun.call_id == call_id,
-                AuditRun.final_status.in_([AuditStatus.NEEDS_REVIEW.value, AuditStatus.INCONCLUSIVE.value]),
+        affected_run_ids.add(v.audit_run_id)
+        action_record = {
+            "actor_id": actor_id,
+            "resolved_at": now.isoformat(),
+            "finding_id": v.violation_id,
+            "audit_run_id": v.audit_run_id,
+            "previous_state": prev_state,
+            "new_state": resolution.outcome.value,
+            "rationale": resolution.rationale,
+        }
+        audit_actions.append(action_record)
+        session.add(
+            WorkflowEvent(
+                external_event_id=f"review-resolution:{v.violation_id}:{uuid4().hex[:12]}",
+                call_id=call_id,
+                event_type="REVIEW_RESOLUTION",
+                actor_role="reviewer",
+                actor_id=actor_id,
+                provenance="authenticated:reviewer",
+                payload_hash=hashlib.sha256(
+                    json.dumps(action_record, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+                payload=action_record,
+                occurred_at=now,
             )
         )
-        .scalars()
-        .all()
-    )
-    target_run_status = (
-        AuditStatus.COMPLIANT.value
-        if resolution.outcome == ViolationStatus.RESOLVED_COMPLIANT
-        else AuditStatus.NON_COMPLIANT.value
-    )
-    for r in runs:
-        r.final_status = target_run_status
 
     session.flush()
+
+    updated_runs = 0
+    if affected_run_ids:
+        runs = session.execute(select(AuditRun).where(AuditRun.audit_run_id.in_(affected_run_ids))).scalars().all()
+        for r in runs:
+            run_viols = (
+                session.execute(select(Violation.status).where(Violation.audit_run_id == r.audit_run_id))
+                .scalars()
+                .all()
+            )
+            if any(
+                s in (ViolationStatus.CONFIRMED.value, ViolationStatus.RESOLVED_NON_COMPLIANT.value)
+                for s in run_viols
+            ):
+                new_run_status = AuditStatus.NON_COMPLIANT.value
+            elif any(s == ViolationStatus.NEEDS_REVIEW.value for s in run_viols):
+                new_run_status = AuditStatus.NEEDS_REVIEW.value
+            elif any(s == ViolationStatus.INCONCLUSIVE.value for s in run_viols):
+                new_run_status = AuditStatus.INCONCLUSIVE.value
+            else:
+                new_run_status = AuditStatus.COMPLIANT.value
+            if r.final_status != new_run_status:
+                r.final_status = new_run_status
+                updated_runs += 1
+
     all_viols = session.execute(select(Violation.status).where(Violation.call_id == call_id)).scalars().all()
     if any(
         s in (ViolationStatus.CONFIRMED.value, ViolationStatus.RESOLVED_NON_COMPLIANT.value) for s in all_viols
@@ -584,12 +729,13 @@ def resolve_call_reviews(
         call.status = AuditStatus.INCONCLUSIVE.value
     else:
         call.status = AuditStatus.COMPLIANT.value
-    call.updated_at = datetime.now(UTC)
+    call.updated_at = now
     session.commit()
 
     return {
         "call_id": call_id,
         "resolved_violations": len(violations),
-        "updated_audit_runs": len(runs),
+        "updated_audit_runs": updated_runs,
         "call_status": call.status,
+        "audit_actions": audit_actions,
     }

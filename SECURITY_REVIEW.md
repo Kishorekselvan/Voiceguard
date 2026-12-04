@@ -1,31 +1,19 @@
 # VoiceGuard Security Review
 
-## 1. Authentication & Authorization Controls
-- **Three-Tier Token Separation (`src/voiceguard/api/auth.py`)**:
-  - `API_INGEST_TOKEN`: Authorized only for `POST /api/v1/events` and `POST /api/v1/events/batch`. Rejected (`403 Forbidden`) on workflow-event, reviewer, and admin endpoints.
-  - `API_WORKFLOW_TOKEN`: Authorized for `POST /api/v1/calls/{call_id}/workflow-events`. Explicitly rejected (`403 Forbidden`) on `require_reviewer_auth` endpoints.
-  - `API_REVIEWER_TOKEN`: Authorized for all reviewer/admin endpoints (`/calls/{call_id}`, `/calls/{call_id}/audit`, `/violations`, `/policies`, `/metrics`, `/reviews/resolve`, `/admin/outbox/recover`) as well as ingest and workflow endpoints.
-  - All token comparisons use constant-time `hmac.compare_digest`.
-- **Production Startup Guard (`validate_runtime_config` in `src/voiceguard/config.py`)**:
-  - When `APP_ENV=production`, application startup fails fast if `AUTH_ENABLED=false`, any default dev token (`dev-ingest-token`, `dev-reviewer-token`, `dev-workflow-token`) is retained, tokens collide across roles, or `RATE_LIMIT_FAIL_CLOSED=false`.
+## 1. Authentication & Credential Separation (`src/voiceguard/api/auth.py`, `src/voiceguard/config.py`)
+- **Strict Three-Role Token Separation**:
+  - `API_INGEST_TOKEN`: Authorized only for `POST /api/v1/events` and `POST /api/v1/events/batch`.
+  - `API_WORKFLOW_TOKEN`: Exclusively authorized for `POST /api/v1/calls/{call_id}/workflow-events` (`require_workflow_auth` rejects both `API_INGEST_TOKEN` and `API_REVIEWER_TOKEN` with `403 Forbidden`).
+  - `API_REVIEWER_TOKEN`: Authorized for reviewer/admin endpoints (`/calls/*`, `/violations`, `/policies`, `/metrics`, `/reviews/resolve`, `/admin/outbox/recover`) and rejected on workflow-event assertions.
+  - Workflow `actor_id` and `provenance` are bound server-side to the authenticated role (`workflow:<actor_id>`, `authenticated:workflow`).
+- **Production Startup Guard (`validate_runtime_config`)**:
+  - Enforces `AUTH_ENABLED=true`, non-placeholder tokens (>= 16 chars), **pairwise uniqueness** across `API_INGEST_TOKEN`, `API_REVIEWER_TOKEN`, and `API_WORKFLOW_TOKEN`, non-default DB credentials, and `REDIS_ENABLED=true` + `RATE_LIMIT_FAIL_CLOSED=true` when rate limiting is enabled.
 
-## 2. Input & Trust-Boundary Hardening
-- **Metadata Sanitization (`src/voiceguard/schemas/events.py`)**:
-  - Rejects untrusted verification/escalation keys in transcript `metadata` (preventing caller spoofing of `P03` identity verification or `P07` escalation handover).
-  - Enforces `MAX_METADATA_BYTES=4096`, `MAX_METADATA_DEPTH=4`, and `MAX_METADATA_COLLECTION_LEN=25`.
-- **Agent Transfer Authorization (`src/voiceguard/ingestion/service.py`)**:
-  - Mid-call `agent_id` changes require a prior authenticated `AGENT_TRANSFER` workflow event; unauthorized mismatches raise `AgentMismatchError` (`409 Conflict`).
-- **AI / LLM Output Containment (`src/voiceguard/llm/ollama_client.py`, `src/voiceguard/evaluation/evaluator.py`)**:
-  - Prompt injection patterns are neutralized (`build_audit_prompt`), transcripts are bounded via `extract_contextual_window` (recording `ai_context_truncated`), LLM responses require an active `policy_id` and non-empty verbatim `evidence_quote`, LLM `SAFE` never overrides `NEEDS_REVIEW` findings, and Llama Guard `UNSAFE`/`FAILED`/`TIMEOUT`/`INCONCLUSIVE` outcomes are preserved.
+## 2. Trust-Boundary & State-Machine Containment
+- **P03 & P07 Trust Boundaries**: Untrusted transcript `metadata` rejects verification/escalation keys; `VERIFICATION_CONFIRMED`, `VERIFICATION_FAILED`, and `VERIFICATION_EXPIRED` require exact active `verification_session_id` and `verification_generation` matching without synthetic-session exceptions or silent expiry clearing/extension.
+- **Agent Transfer Revocation**: `resolve_active_authorized_agent` authorizes only the latest valid `AGENT_TRANSFER` target, revoking prior agents immediately.
+- **AI / LLM Containment**: `build_audit_prompt` slices windows using original offsets before sanitizing injection markers; `validate_llm_result` validates `policy_id` against `policy_evidence_map` and requires verbatim `evidence_quote`.
 
 ## 3. Data Privacy, Logging & Container Hygiene
-- **Recursive Log Redaction (`src/voiceguard/observability/logging.py`)**:
-  - `redact_sensitive_value` recursively masks sensitive keys (`text`, `transcript`, `authorization`, `x-api-key`, `api_key`, `token`, `secret`, `password`, etc.) and regex PII patterns (card numbers, PAN, Aadhaar, OTP) across nested dicts, lists, tuples, sets, and formatted tracebacks.
-- **Container & Network Hardening**:
-  - `Dockerfile` creates and switches to non-root user `voiceguard`.
-  - `docker-compose.yml` binds exposed host ports strictly to `127.0.0.1` (`5432`, `9092`, `8000`, `6379`).
-  - `docker-compose.prod.yml` enforces `APP_ENV=production`, `REDIS_REQUIRED=true`, `RATE_LIMIT_FAIL_CLOSED=true`, and requires explicit non-default credentials/tokens.
-
-## 4. Remaining Security Assumptions / Non-Goals
-- Transport TLS termination, external KMS/secret manager integration, and OIDC/JWT rotation are left to the deployment ingress/platform layer.
-- Prototype policies (`P01`–`P07`) carry `approved_by_yubi: false` and require compliance sign-off prior to production use.
+- **Recursive Log Redaction (`src/voiceguard/observability/logging.py`)**: Redacts cards, PAN, Aadhaar, emails, phone numbers, OTP/PIN/CVV/Bearer tokens, and secret-key naming variations (`_token`, `_secret`, `_key`, `_password`, `_passwd`, `_api_key`) across nested containers and tracebacks.
+- **Container & Network**: Non-root `voiceguard` user in `Dockerfile`, `127.0.0.1` port bindings in `docker-compose.yml`, hardened `docker-compose.prod.yml`.

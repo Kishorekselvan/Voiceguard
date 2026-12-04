@@ -325,8 +325,11 @@ def validate_benchmark_thresholds(
     max_dlq: int = 0,
     max_outbox_failed: int = 0,
     min_audited_pct: float = 100.0,
+    max_kafka_lag: int = 0,
+    max_duplicate_findings: int = 0,
+    max_processing_failures: int = 0,
 ) -> list[str]:
-    """Enforce configurable benchmark failure, DLQ, outbox, and completion thresholds."""
+    """Enforce configurable benchmark HTTP, DLQ, outbox, lag, duplicate, failure, and completion thresholds."""
     failures: list[str] = []
     for st in stages:
         name = str(st["stage"])
@@ -343,6 +346,19 @@ def validate_benchmark_thresholds(
         if float(st["successfully_audited_pct"]) < min_audited_pct:  # type: ignore[arg-type]
             failures.append(
                 f"[{name}] Audited completion {st['successfully_audited_pct']}% < min {min_audited_pct}%"
+            )
+        if int(st.get("kafka_consumer_lag_after_drain", 0)) > max_kafka_lag:  # type: ignore[arg-type]
+            failures.append(
+                f"[{name}] Kafka consumer lag {st.get('kafka_consumer_lag_after_drain')} > max {max_kafka_lag}"
+            )
+        if int(st.get("duplicate_findings", 0)) > max_duplicate_findings:  # type: ignore[arg-type]
+            failures.append(
+                f"[{name}] Duplicate findings {st.get('duplicate_findings')} > max {max_duplicate_findings}"
+            )
+        if int(st.get("processing_retries_or_failures", 0)) > max_processing_failures:  # type: ignore[arg-type]
+            failures.append(
+                f"[{name}] Processing retries/failures {st.get('processing_retries_or_failures')} "
+                f"> max {max_processing_failures}"
             )
     return failures
 

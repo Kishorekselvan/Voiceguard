@@ -267,6 +267,8 @@ class ReviewResolutionIn(BaseModel):
 
     outcome: ViolationStatus
     rationale: str = Field(..., min_length=3, max_length=1000)
+    violation_id: str | None = Field(default=None, min_length=1, max_length=64)
+    violation_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
 
     @field_validator("outcome")
     @classmethod

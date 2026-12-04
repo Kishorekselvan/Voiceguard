@@ -345,7 +345,7 @@ def compute_verification_context(
             ctx.session_id = wf.verification_session_id or f"{call_id}:gen-{ctx.generation}"
             ctx.state = VerificationState.CHALLENGE_ISSUED
             ctx.permitted_actions = ()
-            ctx.expires_at = wf.expires_at
+            ctx.expires_at = _as_utc(wf.expires_at) if wf.expires_at is not None else None
             ctx.transitions.append(f"wf:{wf.external_event_id}->CHALLENGE_ISSUED(gen={ctx.generation})")
 
         elif wf.event_type == WorkflowEventType.VERIFICATION_CONFIRMED:
@@ -355,20 +355,18 @@ def compute_verification_context(
                     f"wf:{wf.external_event_id}:INVALID_TRANSITION_FROM({ctx.state.value})_REJECTED"
                 )
                 continue
-            if wf.verification_generation is not None and wf.verification_generation != ctx.generation:
+            if not wf.verification_session_id or wf.verification_generation is None:
+                ctx.transitions.append(f"wf:{wf.external_event_id}:MISSING_SESSION_OR_GEN_REJECTED")
+                continue
+            if wf.verification_generation != ctx.generation:
                 ctx.transitions.append(f"wf:{wf.external_event_id}:GENERATION_MISMATCH_REJECTED")
                 continue
-            if (
-                wf.verification_session_id
-                and ctx.session_id
-                and wf.verification_session_id != ctx.session_id
-                and not ctx.session_id.startswith(f"{call_id}:gen-")
-            ):
+            if not ctx.session_id or wf.verification_session_id != ctx.session_id:
                 ctx.transitions.append(f"wf:{wf.external_event_id}:SESSION_MISMATCH_REJECTED")
                 continue
-            if wf.verification_session_id:
-                ctx.session_id = wf.verification_session_id
-            ctx.expires_at = _as_utc(wf.expires_at) if wf.expires_at is not None else None
+            if wf.expires_at is not None:
+                conf_exp = _as_utc(wf.expires_at)
+                ctx.expires_at = min(ctx.expires_at, conf_exp) if ctx.expires_at is not None else conf_exp
             if ctx.expires_at is not None and as_of_utc is not None and ctx.expires_at <= as_of_utc:
                 ctx.state = VerificationState.EXPIRED
                 ctx.permitted_actions = ()
@@ -388,19 +386,40 @@ def compute_verification_context(
                     f"wf:{wf.external_event_id}:INVALID_FAILURE_FROM({ctx.state.value})_REJECTED"
                 )
                 continue
+            if ctx.generation > 0:
+                if (
+                    not wf.verification_session_id
+                    or wf.verification_generation is None
+                    or wf.verification_generation != ctx.generation
+                    or wf.verification_session_id != ctx.session_id
+                ):
+                    ctx.transitions.append(f"wf:{wf.external_event_id}:STALE_OR_MISMATCHED_FAILURE_REJECTED")
+                    continue
             ctx.state = VerificationState.VERIFICATION_FAILED
             ctx.permitted_actions = ()
             ctx.transitions.append(f"wf:{wf.external_event_id}->VERIFICATION_FAILED")
 
         elif wf.event_type == WorkflowEventType.VERIFICATION_EXPIRED:
-            if ctx.state in (
+            if ctx.state not in (
                 VerificationState.CHALLENGE_ISSUED,
                 VerificationState.RESPONSE_RECEIVED,
                 VerificationState.VERIFICATION_CONFIRMED,
             ):
-                ctx.state = VerificationState.EXPIRED
-                ctx.permitted_actions = ()
-                ctx.transitions.append(f"wf:{wf.external_event_id}->EXPIRED")
+                ctx.transitions.append(
+                    f"wf:{wf.external_event_id}:INVALID_EXPIRY_FROM({ctx.state.value})_REJECTED"
+                )
+                continue
+            if (
+                not wf.verification_session_id
+                or wf.verification_generation is None
+                or wf.verification_generation != ctx.generation
+                or wf.verification_session_id != ctx.session_id
+            ):
+                ctx.transitions.append(f"wf:{wf.external_event_id}:STALE_OR_MISMATCHED_EXPIRY_REJECTED")
+                continue
+            ctx.state = VerificationState.EXPIRED
+            ctx.permitted_actions = ()
+            ctx.transitions.append(f"wf:{wf.external_event_id}->EXPIRED")
 
     # Enforce expiration at evaluation timestamp and action scoping
     if ctx.state == VerificationState.VERIFICATION_CONFIRMED:
@@ -430,6 +449,7 @@ def compute_escalation_state(
     current: TranscriptTurn,
     request_markers: list[str],
     workflow_events: list[TrustedWorkflowEvent] | None = None,
+    as_of: datetime | None = None,
 ) -> EscalationState:
     """Trusted workflow-driven P07 escalation state machine.
 
@@ -442,14 +462,18 @@ def compute_escalation_state(
     state = EscalationState.NONE
     seen_external_ids: set[str] = set()
 
-    curr_ts = _as_utc(current.timestamp)
+    cutoff_ts = _as_utc(as_of) if as_of is not None else _as_utc(current.timestamp)
     timeline: list[tuple[datetime, int, str, Any]] = []
+    seen_turn_ids: set[str] = set()
     for turn in [*history, current]:
-        if turn.call_id == current.call_id:
-            timeline.append((_as_utc(turn.timestamp), 0, "TURN", turn))
+        if turn.call_id == current.call_id and turn.event_id not in seen_turn_ids:
+            seen_turn_ids.add(turn.event_id)
+            turn_ts = _as_utc(turn.timestamp)
+            if turn_ts <= cutoff_ts:
+                timeline.append((turn_ts, 0, "TURN", turn))
     for wf in workflow_events or []:
         wf_ts = _as_utc(wf.occurred_at)
-        if wf.call_id == current.call_id and wf_ts <= curr_ts:
+        if wf.call_id == current.call_id and wf_ts <= cutoff_ts:
             timeline.append((wf_ts, 1, "WORKFLOW", wf))
 
     timeline.sort(key=lambda item: (item[0], item[1]))

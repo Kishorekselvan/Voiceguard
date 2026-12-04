@@ -9,6 +9,7 @@ import pytest
 
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000")
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
+WORKFLOW_TOKEN = os.getenv("VOICEGUARD_WORKFLOW_TOKEN", os.getenv("API_WORKFLOW_TOKEN", "dev-workflow-token"))
 
 
 @pytest.mark.integration
@@ -56,6 +57,7 @@ def test_live_pipeline_end_to_end_via_api_kafka_postgres() -> None:
                 "verification_session_id": f"{call_id}:gen-1",
                 "verification_generation": 1,
             },
+            headers={"Authorization": f"Bearer {WORKFLOW_TOKEN}"},
         )
         assert wf_resp.status_code == 202
         resp2 = client.post("/api/v1/events", json=events[1])

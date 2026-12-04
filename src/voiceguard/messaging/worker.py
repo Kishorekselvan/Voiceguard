@@ -175,6 +175,21 @@ def process_broker_message(
 
     event_id = event_id_raw.strip()
 
+    # Enforce next_retry_at on retry-topic messages so early deliveries are not processed prematurely
+    if message.topic == settings.kafka_topic_retry and payload.get("next_retry_at"):
+        try:
+            due_at = datetime.fromisoformat(str(payload["next_retry_at"]))
+            if due_at.tzinfo is None:
+                due_at = due_at.replace(tzinfo=UTC)
+            remaining_s = (due_at.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+            if remaining_s > 0.1:
+                producer.publish(topic=settings.kafka_topic_retry, key=call_id, value=payload)
+                return "DEFERRED"
+            if remaining_s > 0:
+                time.sleep(remaining_s)
+        except ValueError:
+            pass
+
     try:
         if payload.get("force_error"):
             raise RuntimeError(str(payload["force_error"]))
@@ -322,22 +337,45 @@ def drain_broker_messages(
     llm_client: OllamaAuditClient | None = None,
 ) -> dict[str, int]:
     """Process currently queued messages from a broker (used in tests and single-pass runs)."""
-    stats = {"PROCESSED": 0, "RETRIED": 0, "DLQ": 0, "DLQ_PERSISTED_ONLY": 0}
+    stats = {"PROCESSED": 0, "RETRIED": 0, "DLQ": 0, "DLQ_PERSISTED_ONLY": 0, "DEFERRED": 0}
+    blocked_partitions: dict[tuple[str, int], int] = {}
     for _ in range(max_messages):
         msg = consumer.poll_message(timeout_seconds=0.1)
         if msg is None:
             break
-        with session_factory() as session:
-            outcome = process_broker_message(
-                session=session,
-                message=msg,
-                producer=producer,
-                bundle=bundle,
-                settings=settings,
-                llm_client=llm_client,
+        part_key = (msg.topic, msg.partition)
+        failed_offset = blocked_partitions.get(part_key)
+        if failed_offset is not None and msg.offset > failed_offset:
+            consumer.seek_message(
+                BrokerMessage(
+                    topic=msg.topic,
+                    key=msg.key,
+                    value=None,
+                    partition=msg.partition,
+                    offset=failed_offset,
+                )
             )
+            continue
+        try:
+            with session_factory() as session:
+                outcome = process_broker_message(
+                    session=session,
+                    message=msg,
+                    producer=producer,
+                    bundle=bundle,
+                    settings=settings,
+                    llm_client=llm_client,
+                )
+        except SQLAlchemyError:
+            blocked_partitions[part_key] = msg.offset
+            consumer.seek_message(msg)
+            raise
+        if failed_offset is not None and msg.offset == failed_offset:
+            blocked_partitions.pop(part_key, None)
         consumer.commit_message(msg)
         stats[outcome] = stats.get(outcome, 0) + 1
+        if outcome == "DEFERRED":
+            time.sleep(0.02)
     return stats
 
 
@@ -351,6 +389,7 @@ def run_worker_loop(
 ) -> None:
     """Continuously poll Kafka topics and commit offsets only after durable persistence."""
     running = True
+    blocked_partitions: dict[tuple[str, int], int] = {}
 
     def _stop(_signum: int, _frame: object) -> None:
         nonlocal running
@@ -376,6 +415,20 @@ def run_worker_loop(
             if msg is None:
                 continue
 
+            part_key = (msg.topic, msg.partition)
+            failed_offset = blocked_partitions.get(part_key)
+            if failed_offset is not None and msg.offset > failed_offset:
+                consumer.seek_message(
+                    BrokerMessage(
+                        topic=msg.topic,
+                        key=msg.key,
+                        value=None,
+                        partition=msg.partition,
+                        offset=failed_offset,
+                    )
+                )
+                continue
+
             try:
                 with session_factory() as session:
                     process_broker_message(
@@ -385,17 +438,37 @@ def run_worker_loop(
                         bundle=bundle,
                         settings=settings,
                     )
+                if failed_offset is not None and msg.offset == failed_offset:
+                    blocked_partitions.pop(part_key, None)
                 consumer.commit_message(msg)
             except SQLAlchemyError as db_exc:
+                blocked_partitions[part_key] = msg.offset
+                consumer.seek_message(msg)
                 logger.error(
-                    "Database unavailable while processing message; skipping offset commit",
-                    extra={"extra_data": {"error": str(db_exc)}},
+                    "Database unavailable while processing message; sought back partition and skipped commit",
+                    extra={
+                        "extra_data": {
+                            "topic": msg.topic,
+                            "partition": msg.partition,
+                            "offset": msg.offset,
+                            "error": str(db_exc),
+                        }
+                    },
                 )
-                time.sleep(1.0)
+                time.sleep(0.5)
             except Exception as loop_exc:  # noqa: BLE001
+                blocked_partitions[part_key] = msg.offset
+                consumer.seek_message(msg)
                 logger.error(
-                    "Unhandled worker loop error; keeping worker alive",
-                    extra={"extra_data": {"error": str(loop_exc)}},
+                    "Unhandled worker loop error; sought back partition and keeping worker alive",
+                    extra={
+                        "extra_data": {
+                            "topic": msg.topic,
+                            "partition": msg.partition,
+                            "offset": msg.offset,
+                            "error": str(loop_exc),
+                        }
+                    },
                 )
                 time.sleep(0.5)
     finally:

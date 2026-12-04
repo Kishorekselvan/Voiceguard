@@ -80,8 +80,9 @@ def build_audit_prompt(
     evidence_snippets: list[str] | None = None,
 ) -> tuple[str, bool]:
     """Build prompt-injection-resistant JSON evaluation prompt with centered evidence windowing."""
-    sanitized_text = _PROMPT_INJECTION_MARKERS.sub("[FILTERED_DIRECTIVE]", text)
-    bounded_text, truncated = extract_contextual_window(sanitized_text, flagged_spans, max_chars)
+    # Slice centered window using ORIGINAL transcript offsets before sanitizing injection markers
+    bounded_raw, truncated = extract_contextual_window(text, flagged_spans, max_chars)
+    bounded_text = _PROMPT_INJECTION_MARKERS.sub("[FILTERED_DIRECTIVE]", bounded_raw)
     policies_str = ", ".join(flagged_policies) if flagged_policies else "General compliance"
     evidence_str = "; ".join(evidence_snippets) if evidence_snippets else "None"
     prompt = (
