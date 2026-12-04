@@ -49,3 +49,16 @@
    - Added Alembic `0003_security_hardening` (`JSONB` alignment, `workflow_events`, `audit_result_outbox`, `policy_bundles`).
    - Fixed dataset UTC normalization, separated `unmapped_labels`, added `evaluate_adapter_ground_truth`, and enforced benchmark threshold validation (`scripts/run_benchmark.py`).
    - Authored `REMEDIATION_REPORT.md`, `TEST_RESULTS.md`, `SECURITY_REVIEW.md`, and `MERGE_READINESS.md`.
+
+## Hybrid Deterministic, Contextual AI & Safety Architecture (`feat/voiceguard-mandatory-contextual-ai`)
+1. **Policy Registry & Redis Cache**:
+   - Upgraded `policies/policies.yaml` to `2026.12.04-v4` (`P01`–`P07` at `2.0.0`, `approved_by_yubi: false`) with `category`, `detection_methods`, `contextual_requirements`, `safety_requirements`, `recommended_action`, `provenance_category`, and `effective_date`.
+   - Added checksum-verified Redis policy bundle caching (`get_policy_bundle`, `set_policy_bundle`, `invalidate_policy_bundle`) and context caching in `redis_cache.py` + `registry.py`.
+2. **Mandatory Contextual AI, Context Builder & Llama Guard**:
+   - Added `context_builder.py` (`build_conversation_context`, `mask_pii_with_mapping`) with strict no-future-turn filtering, PII masking, and `redacted_spans`.
+   - Extended `ollama_client.py` with `evaluate_context`, `classify_safety`, `LLAMA_GUARD_CATEGORY_MAP`, `check_ollama_readiness`, `BoundedSemaphore` concurrency (`OLLAMA_MAX_CONCURRENCY=4`), and `trust_env=False` for local Ollama reachability.
+   - Added `AIReviewTask` (`0004_mandatory_ai` migration), `ai_worker.py` (`voiceguard.ai-review` consumer + Phase 1/2/3 `audit_generation` barrier + durable retries), and `evaluate_call_completion` (`POST /api/v1/calls/{call_id}/complete`).
+3. **Frontend Dashboard, Dataset Hybrid Eval & Benchmarks**:
+   - Built React + Vite + TypeScript reviewer & monitoring dashboard (`frontend/`) backed by paginated/masked endpoints (`GET /api/v1/calls`, `GET /api/v1/ai-reviews`, `GET /api/v1/monitoring/ollama`, `GET /api/v1/calls/{call_id}/audit`).
+   - Added `evaluate_adapter_hybrid` in `datasets/evaluation.py` and 9 workload profiles + hardware/model metadata in `scripts/run_benchmark.py`.
+   - Authored `AI_ARCHITECTURE.md`, `AI_INTEGRATION_REPORT.md`, `AI_TEST_RESULTS.md`, `AI_SECURITY_REVIEW.md`, `SCALABILITY_REPORT.md`, and updated `README.md` & `policies/POLICY_CATALOG.md`.

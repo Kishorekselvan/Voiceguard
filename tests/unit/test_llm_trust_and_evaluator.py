@@ -26,6 +26,9 @@ def _run_case(
     cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=ai_enabled,
+        ai_required=ai_enabled,
+        ollama_guard_enabled=False,
+        guard_required_for_safety=False,
         ollama_max_retries=0,
         ollama_timeout_seconds=1.0,
     )

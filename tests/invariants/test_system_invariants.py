@@ -74,7 +74,7 @@ def test_invariant_1_to_3_durable_lifecycle_evidence_and_policy_version(
 
         run = session.execute(select(AuditRun).where(AuditRun.event_id == "inv1-e1")).scalar_one()
         assert run.policy_bundle_version == policy_bundle.bundle_version
-        assert run.policy_versions_snapshot["P02"] == "1.0.0"
+        assert run.policy_versions_snapshot["P02"] == "2.0.0"
 
         violations = session.execute(select(Violation).where(Violation.event_id == "inv1-e1")).scalars().all()
         assert len(violations) >= 1

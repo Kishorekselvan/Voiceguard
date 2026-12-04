@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     kafka_bootstrap_servers: str = "127.0.0.1:9092"
     kafka_topic_call_events: str = "voiceguard.call-events"
     kafka_topic_audit_results: str = "voiceguard.audit-results"
+    kafka_topic_ai_review: str = "voiceguard.ai-review"
     kafka_topic_retry: str = "voiceguard.call-events-retry"
     kafka_topic_dlq: str = "voiceguard.call-events-dlq"
     kafka_consumer_group: str = "voiceguard-audit-workers"
@@ -58,16 +59,22 @@ class Settings(BaseSettings):
     # Policies
     policy_file_path: str = str(Path("policies") / "policies.yaml")
 
-    # Optional AI / Ollama
-    ai_enabled: bool = False
+    # Mandatory Contextual AI / Ollama & Llama Guard
+    ai_required: bool = True
+    ai_enabled: bool = True
+    guard_required_for_safety: bool = True
     ollama_base_url: str = "http://host.docker.internal:11434"
     ollama_model: str = "llama3.2:3b"
+    ollama_context_model: str = "llama3.2:3b"
     ollama_guard_model: str = "llama-guard3:1b"
-    ollama_guard_enabled: bool = False
+    ollama_guard_enabled: bool = True
     ollama_timeout_seconds: float = 15.0
-    ollama_max_retries: int = 1
+    ollama_max_retries: int = 2
+    ollama_max_concurrency: int = 4
     ai_max_input_chars: int = 4000
-    ai_prompt_version: str = "v1.0.0"
+    ai_max_context_turns: int = 12
+    ai_queue_max_pending: int = 500
+    ai_prompt_version: str = "v2.0.0"
 
     # Optional Redis / Rate Limiting
     redis_enabled: bool = False

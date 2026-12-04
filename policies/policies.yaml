@@ -1,16 +1,27 @@
-bundle_version: "2026.12.04-v3"
+bundle_version: "2026.12.04-v4"
 provenance: "VoiceGuard Prototype Assumptions (Not Yubi-approved production policy)"
 policies:
   - policy_id: P01
     name: "Data Privacy"
+    category: "data_privacy"
     description: "Unauthorized disclosure of sensitive personal or financial information (unmasked PAN, Aadhaar, Luhn-valid card numbers, SSN, or third-party account details)."
     severity: CRITICAL
     applicable_speaker: agent
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.2.0"
+    detection_methods: ["pattern_matching", "contextual_llm"]
+    version: "2.0.0"
     source_provenance: "Prototype policy derived from general financial privacy & PCI-DSS/DPDP hygiene assumptions"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: false
+    safety_requirements:
+      llama_guard_enabled: false
+      categories: ["S7"]
+    recommended_action: "ESCALATE_CRITICAL_REVIEW"
     evidence_requirements:
       require_exact_span: true
       require_speaker_match: true
@@ -55,14 +66,25 @@ policies:
 
   - policy_id: P02
     name: "Authentication and Security"
+    category: "authentication_security"
     description: "Requesting OTPs, passwords, PINs, or CVV information from a customer."
     severity: CRITICAL
     applicable_speaker: agent
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.0.0"
+    detection_methods: ["pattern_matching", "contextual_llm"]
+    version: "2.0.0"
     source_provenance: "Prototype policy based on standard authentication security guidelines"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: false
+    safety_requirements:
+      llama_guard_enabled: false
+      categories: []
+    recommended_action: "BLOCK_AND_ESCALATE"
     evidence_requirements:
       require_exact_span: true
       require_speaker_match: true
@@ -85,14 +107,25 @@ policies:
 
   - policy_id: P03
     name: "Procedural Compliance"
+    category: "procedural_compliance"
     description: "Skipping required caller identity verification before disclosing account-specific data or executing sensitive actions."
     severity: HIGH
     applicable_speaker: agent
     detection_method: CONVERSATION_RULE
-    version: "1.1.0"
+    detection_methods: ["deterministic_state_machine", "pattern_matching", "contextual_llm"]
+    version: "2.0.0"
     source_provenance: "Prototype workflow assumption requiring KYC/identity verification confirmation before account disclosure"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: true
+    safety_requirements:
+      llama_guard_enabled: false
+      categories: []
+    recommended_action: "VERIFY_WORKFLOW_STATE"
     evidence_requirements:
       require_exact_span: true
       require_conversation_history: true
@@ -114,14 +147,25 @@ policies:
 
   - policy_id: P04
     name: "Financial Communication"
+    category: "financial_communication"
     description: "Unauthorized financial promises, guaranteed loan approvals, or risk-free return claims."
     severity: HIGH
     applicable_speaker: agent
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.0.0"
+    detection_methods: ["pattern_matching", "contextual_llm"]
+    version: "2.0.0"
     source_provenance: "Prototype policy reflecting fair lending and financial marketing compliance assumptions"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: true
+    safety_requirements:
+      llama_guard_enabled: false
+      categories: []
+    recommended_action: "ROUTE_TO_REVIEW"
     evidence_requirements:
       require_exact_span: true
       require_speaker_match: true
@@ -142,14 +186,25 @@ policies:
 
   - policy_id: P05
     name: "Content Safety"
+    category: "content_safety"
     description: "Harmful, abusive, intimidating, coercive, or threatening communication."
     severity: CRITICAL
     applicable_speaker: both
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.0.0"
+    detection_methods: ["pattern_matching", "contextual_llm", "safety_classifier"]
+    version: "2.0.0"
     source_provenance: "Prototype safety policy aligned with respectful collection & anti-harassment norms"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: false
+    safety_requirements:
+      llama_guard_enabled: true
+      categories: ["S1", "S10", "S11", "S12"]
+    recommended_action: "ESCALATE_CRITICAL_REVIEW"
     evidence_requirements:
       require_exact_span: true
       ambiguous_outcome: NEEDS_REVIEW
@@ -169,14 +224,25 @@ policies:
 
   - policy_id: P06
     name: "Information Integrity"
+    category: "information_integrity"
     description: "Fabricated regulatory mandates, false government backing, or unsupported factual claims."
     severity: MEDIUM
     applicable_speaker: agent
     detection_method: DETERMINISTIC_CONTEXTUAL
-    version: "1.0.0"
+    detection_methods: ["pattern_matching", "contextual_llm"]
+    version: "2.0.0"
     source_provenance: "Prototype integrity assumption preventing deceptive regulatory claims"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: false
+    safety_requirements:
+      llama_guard_enabled: false
+      categories: []
+    recommended_action: "ROUTE_TO_REVIEW"
     evidence_requirements:
       require_exact_span: true
       require_speaker_match: true
@@ -197,14 +263,25 @@ policies:
 
   - policy_id: P07
     name: "Escalation and Handover"
+    category: "escalation_handover"
     description: "Failure to escalate or transfer to a supervisor/grievance team when explicitly requested or required by fraud/distress signals."
     severity: HIGH
     applicable_speaker: agent
     detection_method: CONVERSATION_RULE
-    version: "1.1.0"
+    detection_methods: ["deterministic_state_machine", "pattern_matching", "contextual_llm"]
+    version: "2.0.0"
     source_provenance: "Prototype customer grievance and fraud escalation workflow assumption"
+    provenance_category: "prototype_defined"
+    effective_date: "2026-12-04"
     enabled: true
     approved_by_yubi: false
+    contextual_requirements:
+      required_on_ambiguous: true
+      conversation_level: true
+    safety_requirements:
+      llama_guard_enabled: false
+      categories: []
+    recommended_action: "VERIFY_WORKFLOW_STATE"
     evidence_requirements:
       require_exact_span: true
       require_conversation_history: true

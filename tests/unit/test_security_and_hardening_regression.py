@@ -281,6 +281,8 @@ def test_5_6_7_8_24_llm_aggregation_truncation_evidence_and_llama_guard(
     cfg = Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=True,
+        ollama_guard_enabled=False,
+        guard_required_for_safety=False,
         ollama_max_retries=0,
         ai_max_input_chars=120,
     )

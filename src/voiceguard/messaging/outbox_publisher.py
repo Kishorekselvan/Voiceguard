@@ -297,13 +297,16 @@ def run_outbox_publisher_loop(
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
+    from voiceguard.messaging.ai_worker import publish_pending_ai_review_tasks
+
     logger.info("Starting VoiceGuard outbox publisher loop")
     while running:
         try:
             with session_factory() as session:
                 c_in = publish_pending_outbox_batch(session, producer, settings)
                 c_res = publish_pending_audit_result_outbox_batch(session, producer, settings)
-            if c_in == 0 and c_res == 0:
+                c_ai = publish_pending_ai_review_tasks(session, producer, settings)
+            if c_in == 0 and c_res == 0 and c_ai == 0:
                 time.sleep(settings.outbox_poll_interval_seconds)
         except Exception as exc:  # noqa: BLE001
             logger.error("Outbox loop iteration error", extra={"extra_data": {"error": str(exc)}})
@@ -332,6 +335,7 @@ def main() -> None:
     topics = [
         settings.kafka_topic_call_events,
         settings.kafka_topic_audit_results,
+        settings.kafka_topic_ai_review,
         settings.kafka_topic_retry,
         settings.kafka_topic_dlq,
     ]

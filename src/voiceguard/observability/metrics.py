@@ -4,6 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from voiceguard.database.models import (
+    AIReviewTask,
     AuditRun,
     Call,
     OutboxEvent,
@@ -65,6 +66,28 @@ def collect_metrics(session: Session) -> MetricsOut:
     ).all()
     audit_runs_by_status = {str(status): int(cnt) for status, cnt in run_rows}
 
+    ai_pending = session.execute(
+        select(func.count(AIReviewTask.ai_task_id)).where(
+            AIReviewTask.status.in_(["PENDING", "QUEUED", "RETRY_PENDING", "PROCESSING"])
+        )
+    ).scalar_one()
+    ai_completed = session.execute(
+        select(func.count(AIReviewTask.ai_task_id)).where(AIReviewTask.status == "COMPLETED")
+    ).scalar_one()
+    ai_failed = session.execute(
+        select(func.count(AIReviewTask.ai_task_id)).where(AIReviewTask.status.in_(["INCONCLUSIVE", "FAILED"]))
+    ).scalar_one()
+    ai_avg_lat = session.execute(
+        select(func.avg(AIReviewTask.inference_latency_ms)).where(AIReviewTask.inference_latency_ms.is_not(None))
+    ).scalar_one()
+    pol_rows = session.execute(
+        select(Violation.policy_id, func.count(Violation.violation_id)).group_by(Violation.policy_id)
+    ).all()
+    policy_violation_counts = {str(pid): int(cnt) for pid, cnt in pol_rows}
+    completion_pct = (
+        round((int(events_processed) / int(total_events)) * 100.0, 2) if int(total_events) > 0 else 100.0
+    )
+
     return MetricsOut(
         total_calls=int(total_calls),
         total_events=int(total_events),
@@ -82,4 +105,10 @@ def collect_metrics(session: Session) -> MetricsOut:
         processing_failures=int(processing_failures),
         calls_by_status=calls_by_status,
         audit_runs_by_status=audit_runs_by_status,
+        ai_pending_evaluations=int(ai_pending),
+        ai_completed_evaluations=int(ai_completed),
+        ai_failed_evaluations=int(ai_failed),
+        ai_avg_latency_ms=round(float(ai_avg_lat or 0.0), 2),
+        policy_violation_counts=policy_violation_counts,
+        audit_completion_pct=completion_pct,
     )

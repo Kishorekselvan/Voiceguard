@@ -39,6 +39,7 @@ def _settings() -> Settings:
         api_reviewer_token="reviewer-secret-token-9999",
         api_workflow_token="workflow-secret-token-9999",
         ai_enabled=False,
+        ai_required=False,
     )
 
 

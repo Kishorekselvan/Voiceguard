@@ -125,3 +125,49 @@ class RedisCacheClient:
             self._client.delete(key)
         except Exception:  # noqa: BLE001
             return
+
+    def get_policy_bundle(
+        self, bundle_version: str, expected_checksum: str | None = None
+    ) -> dict[str, Any] | None:
+        """Read cached policy bundle JSON; reject and evict if checksum mismatches."""
+        key = f"vg:policy_bundle:{bundle_version}"
+        cached = self.get_json(key)
+        if not cached:
+            return None
+        if expected_checksum and cached.get("bundle_checksum") != expected_checksum:
+            self.delete(key)
+            return None
+        return cached
+
+    def set_policy_bundle(
+        self,
+        bundle_version: str,
+        bundle_checksum: str,
+        bundle_payload: dict[str, Any],
+        ttl_seconds: int | None = None,
+    ) -> None:
+        """Cache immutable policy bundle by version and checksum (non-authoritative)."""
+        ttl = ttl_seconds or self.settings.policy_cache_ttl_seconds
+        payload = {"bundle_version": bundle_version, "bundle_checksum": bundle_checksum, "bundle": bundle_payload}
+        self.set_json(f"vg:policy_bundle:{bundle_version}", payload, ttl_seconds=ttl)
+        self.set_json(
+            "vg:policy_bundle:active",
+            {"bundle_version": bundle_version, "bundle_checksum": bundle_checksum},
+            ttl_seconds=ttl,
+        )
+
+    def invalidate_policy_bundle(self, bundle_version: str | None = None) -> None:
+        """Invalidate active policy cache pointer and optional specific version."""
+        self.delete("vg:policy_bundle:active")
+        if bundle_version:
+            self.delete(f"vg:policy_bundle:{bundle_version}")
+
+    def get_context_cache(self, call_id: str, sequence_number: int) -> dict[str, Any] | None:
+        """Non-authoritative context acceleration cache."""
+        return self.get_json(f"vg:ctx:{call_id}:{sequence_number}")
+
+    def set_context_cache(
+        self, call_id: str, sequence_number: int, context_payload: dict[str, Any], ttl_seconds: int = 120
+    ) -> None:
+        """Store non-authoritative context snapshot in Redis."""
+        self.set_json(f"vg:ctx:{call_id}:{sequence_number}", context_payload, ttl_seconds=ttl_seconds)

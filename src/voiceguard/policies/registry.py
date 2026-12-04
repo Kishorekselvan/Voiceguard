@@ -73,6 +73,14 @@ class PolicyRuleDefinition(BaseModel):
         return patterns
 
 
+VALID_DETECTION_METHODS = frozenset(
+    {"pattern_matching", "deterministic_state_machine", "contextual_llm", "safety_classifier"}
+)
+VALID_PROVENANCE_CATEGORIES = frozenset(
+    {"dataset_derived", "prototype_defined", "organization_approved"}
+)
+
+
 class PolicyDefinition(BaseModel):
     """Validated policy entry."""
 
@@ -80,16 +88,44 @@ class PolicyDefinition(BaseModel):
 
     policy_id: str = Field(..., pattern=r"^P\d{2,}$")
     name: str = Field(..., min_length=1, max_length=128)
+    category: str = Field(default="general_compliance", min_length=1, max_length=64)
     description: str = Field(..., min_length=1)
     severity: ViolationSeverity
     applicable_speaker: str = Field(..., pattern=r"^(agent|customer|both)$")
     detection_method: DetectionMethod
+    detection_methods: list[str] = Field(default_factory=lambda: ["pattern_matching"])
     version: str = Field(..., min_length=1, max_length=32)
     source_provenance: str = Field(..., min_length=1)
+    provenance_category: str = Field(default="prototype_defined")
+    effective_date: str = Field(default="2026-12-04", min_length=4, max_length=32)
     enabled: bool = True
     approved_by_yubi: bool = False
     evidence_requirements: dict[str, Any] = Field(default_factory=dict)
+    contextual_requirements: dict[str, Any] = Field(
+        default_factory=lambda: {"required_on_ambiguous": True, "conversation_level": False}
+    )
+    safety_requirements: dict[str, Any] = Field(
+        default_factory=lambda: {"llama_guard_enabled": False, "categories": []}
+    )
+    recommended_action: str = Field(default="ROUTE_TO_REVIEW", min_length=1, max_length=64)
     rules: list[PolicyRuleDefinition] = Field(..., min_length=1)
+
+    @field_validator("detection_methods")
+    @classmethod
+    def validate_detection_methods(cls, methods: list[str]) -> list[str]:
+        if not methods:
+            raise ValueError("Policy must declare at least one detection method")
+        invalid = [m for m in methods if m not in VALID_DETECTION_METHODS]
+        if invalid:
+            raise ValueError(f"Unsupported detection_methods: {invalid}")
+        return list(dict.fromkeys(methods))
+
+    @field_validator("provenance_category")
+    @classmethod
+    def validate_provenance_category(cls, value: str) -> str:
+        if value not in VALID_PROVENANCE_CATEGORIES:
+            raise ValueError(f"Unsupported provenance_category '{value}'")
+        return value
 
     @model_validator(mode="after")
     def validate_unique_rules(self) -> "PolicyDefinition":
@@ -125,6 +161,19 @@ class PolicyBundle(BaseModel):
 
     def enabled_policies(self) -> list[PolicyDefinition]:
         return [p for p in self.policies if p.enabled]
+
+    def contextual_policy_ids(self) -> set[str]:
+        return {p.policy_id for p in self.policies if p.enabled and "contextual_llm" in p.detection_methods}
+
+    def conversation_level_policy_ids(self) -> set[str]:
+        return {
+            p.policy_id
+            for p in self.policies
+            if p.enabled and bool(p.contextual_requirements.get("conversation_level"))
+        }
+
+    def safety_policy_ids(self) -> set[str]:
+        return {p.policy_id for p in self.policies if p.enabled and "safety_classifier" in p.detection_methods}
 
 
 def compute_policy_checksum(policy: PolicyDefinition) -> str:
@@ -254,6 +303,50 @@ def sync_policies_to_db(session: Session, bundle: PolicyBundle) -> None:
             )
         )
     session.commit()
+
+
+def sync_policies_to_db_with_cache(
+    session: Session,
+    bundle: PolicyBundle,
+    redis_cache: Any | None = None,
+) -> None:
+    """Persist policy bundle to PostgreSQL and invalidate/refresh non-authoritative Redis cache."""
+    sync_policies_to_db(session, bundle)
+    if redis_cache is not None:
+        redis_cache.invalidate_policy_bundle()
+        redis_cache.set_policy_bundle(
+            bundle_version=bundle.bundle_version,
+            bundle_checksum=compute_bundle_checksum(bundle),
+            bundle_payload=bundle.model_dump(mode="json"),
+        )
+
+
+def load_bundle_with_cache(
+    session: Session,
+    bundle_version: str,
+    redis_cache: Any | None = None,
+) -> PolicyBundle:
+    """Load immutable bundle via Redis cache (checksum-verified) with authoritative PostgreSQL fallback."""
+    if redis_cache is not None and getattr(redis_cache, "enabled", False):
+        bundle_rec = session.get(PolicyBundleRecord, bundle_version)
+        expected_checksum = bundle_rec.bundle_checksum if bundle_rec is not None else None
+        cached = redis_cache.get_policy_bundle(bundle_version, expected_checksum=expected_checksum)
+        if cached and isinstance(cached.get("bundle"), dict):
+            try:
+                candidate = PolicyBundle.model_validate(cached["bundle"])
+                if expected_checksum is None or compute_bundle_checksum(candidate) == expected_checksum:
+                    return candidate
+            except Exception:  # noqa: BLE001
+                redis_cache.invalidate_policy_bundle(bundle_version)
+
+    bundle = load_bundle_for_version(session, bundle_version)
+    if redis_cache is not None and getattr(redis_cache, "enabled", False):
+        redis_cache.set_policy_bundle(
+            bundle_version=bundle.bundle_version,
+            bundle_checksum=compute_bundle_checksum(bundle),
+            bundle_payload=bundle.model_dump(mode="json"),
+        )
+    return bundle
 
 
 def load_bundle_for_version(session: Session, bundle_version: str) -> PolicyBundle:

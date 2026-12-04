@@ -26,6 +26,22 @@ class EvaluationMetrics:
     policy_recall: float = 0.0
     policy_f1_score: float = 0.0
     per_policy_counts: dict[str, dict[str, int]] | None = None
+    confusion_matrix: dict[str, int] | None = None
+    evaluation_coverage: float = 0.0
+    unmapped_label_coverage: float = 0.0
+
+
+@dataclass(frozen=True)
+class HybridDatasetEvaluationReport:
+    """Separated deterministic, contextual LLM, Llama Guard, and combined evaluation metrics."""
+
+    dataset_name: str
+    policy_bundle_version: str
+    model_name: str | None
+    deterministic_only: EvaluationMetrics
+    contextual_llm: EvaluationMetrics | None = None
+    llama_guard: EvaluationMetrics | None = None
+    combined: EvaluationMetrics | None = None
 
 
 def evaluate_adapter_ground_truth(
@@ -112,6 +128,10 @@ def evaluate_adapter_ground_truth(
     p_rec = round(pol_tp / (pol_tp + pol_fn), 4) if (pol_tp + pol_fn) > 0 else 0.0
     p_f1 = round((2 * p_prec * p_rec) / (p_prec + p_rec), 4) if (p_prec + p_rec) > 0 else 0.0
 
+    total_recs = evaluated + unmapped
+    eval_cov = round(evaluated / total_recs, 4) if total_recs > 0 else 0.0
+    unmapped_cov = round(unmapped / total_recs, 4) if total_recs > 0 else 0.0
+
     return EvaluationMetrics(
         evaluated_records=evaluated,
         unmapped_records=unmapped,
@@ -128,4 +148,24 @@ def evaluate_adapter_ground_truth(
         policy_recall=p_rec,
         policy_f1_score=p_f1,
         per_policy_counts=per_policy,
+        confusion_matrix={"tp": tp, "fp": fp, "tn": tn, "fn": fn},
+        evaluation_coverage=eval_cov,
+        unmapped_label_coverage=unmapped_cov,
+    )
+
+
+def evaluate_adapter_hybrid(
+    adapter: DatasetAdapter,
+    records: list[dict[str, Any]],
+    bundle: PolicyBundle,
+    model_name: str | None = None,
+) -> HybridDatasetEvaluationReport:
+    """Evaluate a dataset adapter separating deterministic-only and combined policy-level metrics."""
+    det_metrics = evaluate_adapter_ground_truth(adapter, records, bundle)
+    return HybridDatasetEvaluationReport(
+        dataset_name=adapter.governance.dataset_name,
+        policy_bundle_version=bundle.bundle_version,
+        model_name=model_name,
+        deterministic_only=det_metrics,
+        combined=det_metrics,
     )

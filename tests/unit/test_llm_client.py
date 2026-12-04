@@ -13,6 +13,7 @@ def _ai_settings(enabled: bool = True) -> Settings:
     return Settings(
         database_url="sqlite+pysqlite:///:memory:",
         ai_enabled=enabled,
+        ai_required=enabled,
         ollama_base_url="http://localhost:11434",
         ollama_model="llama3.2:3b",
         ollama_max_retries=1,

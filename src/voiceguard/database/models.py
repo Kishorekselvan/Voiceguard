@@ -311,3 +311,42 @@ class ProcessingFailure(Base):
     is_dead_letter: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AIReviewTask(Base):
+    """Durable mandatory contextual AI & Llama Guard evaluation task."""
+
+    __tablename__ = "ai_review_tasks"
+    __table_args__ = (
+        Index("ix_ai_review_status_next_attempt", "status", "next_attempt_at"),
+        Index("ix_ai_review_call_purpose", "call_id", "review_purpose"),
+    )
+
+    ai_task_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    idempotency_key: Mapped[str] = mapped_column(String(192), unique=True, index=True, nullable=False)
+    call_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("calls.call_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    audit_run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("audit_runs.audit_run_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    event_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    source_event_ids: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
+    policy_bundle_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    policy_ids: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
+    review_purpose: Mapped[str] = mapped_column(String(32), default="EVENT_CONTEXTUAL", nullable=False)
+    context_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="PENDING", nullable=False)
+    model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    contextual_verdict: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_references: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONType, nullable=True)
+    safety_classification: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    inference_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

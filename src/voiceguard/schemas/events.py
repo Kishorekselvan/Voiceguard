@@ -78,6 +78,7 @@ class DetectionMethod(StrEnum):
 
 
 class AIStatus(StrEnum):
+    PENDING = "PENDING"
     DISABLED = "DISABLED"
     SKIPPED = "SKIPPED"
     SAFE = "SAFE"
@@ -389,10 +390,50 @@ class CallSummaryOut(BaseModel):
     updated_at: datetime
 
 
+class AIReviewTaskOut(BaseModel):
+    ai_task_id: str
+    call_id: str
+    audit_run_id: str
+    event_id: str
+    policy_bundle_version: str
+    policy_ids: list[str]
+    review_purpose: str
+    status: str
+    model_name: str | None = None
+    prompt_version: str | None = None
+    contextual_verdict: str | None = None
+    confidence: float | None = None
+    evidence_references: list[dict[str, Any]] | None = None
+    safety_classification: dict[str, Any] | None = None
+    inference_latency_ms: float | None = None
+    retry_count: int = 0
+    error_message: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class MaskedTranscriptTurnOut(BaseModel):
+    event_id: str
+    sequence_number: int
+    speaker: Speaker
+    masked_text: str
+    timestamp: datetime
+
+
 class CallAuditDetailOut(BaseModel):
     call: CallSummaryOut
     audit_runs: list[AuditRunOut]
     violations: list[ViolationOut]
+    timeline: list[MaskedTranscriptTurnOut] = Field(default_factory=list)
+    ai_reviews: list[AIReviewTaskOut] = Field(default_factory=list)
+    review_history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PaginatedCallsOut(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[CallSummaryOut]
 
 
 class PolicySummaryOut(BaseModel):
@@ -432,3 +473,9 @@ class MetricsOut(BaseModel):
     processing_failures: int
     calls_by_status: dict[str, int]
     audit_runs_by_status: dict[str, int] = Field(default_factory=dict)
+    ai_pending_evaluations: int = 0
+    ai_completed_evaluations: int = 0
+    ai_failed_evaluations: int = 0
+    ai_avg_latency_ms: float = 0.0
+    policy_violation_counts: dict[str, int] = Field(default_factory=dict)
+    audit_completion_pct: float = 100.0

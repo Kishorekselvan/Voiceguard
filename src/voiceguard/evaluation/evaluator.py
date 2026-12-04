@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from voiceguard.config import Settings
 from voiceguard.database.models import (
+    AIReviewTask,
     AuditResultOutbox,
     AuditRun,
     Call,
@@ -23,6 +24,7 @@ from voiceguard.detection.engine import (
     TrustedWorkflowEvent,
     evaluate_event_deterministically,
 )
+from voiceguard.llm.context_builder import BuiltConversationContext, build_conversation_context
 from voiceguard.llm.ollama_client import LLMReviewResult, OllamaAuditClient
 from voiceguard.observability.logging import get_logger
 from voiceguard.policies.registry import (
@@ -61,8 +63,9 @@ def validate_llm_result(
     transcript_text: str,
     evaluated_policy_ids: set[str],
     policy_evidence_map: dict[str, list[str]] | None = None,
+    context: BuiltConversationContext | None = None,
 ) -> tuple[LLMReviewResult | None, tuple[int, int, str] | None]:
-    """Verify LLM policy ID, evidence quote, and non-truncated context against source event."""
+    """Verify LLM policy ID, evidence_items/quote, and non-truncated context against source events."""
     if llm_result is None or llm_result.payload is None:
         return llm_result, None
 
@@ -128,9 +131,57 @@ def validate_llm_result(
             )
 
     validated_span: tuple[int, int, str] | None = None
+    if payload.evidence_items:
+        allowed_ids = set(context.source_event_ids) if context else set()
+        turn_map = {t.event_id: t for t in context.turns} if context else {}
+        for item in payload.evidence_items:
+            if context and item.event_id not in allowed_ids:
+                return (
+                    LLMReviewResult(
+                        ai_status=AIStatus.INCONCLUSIVE,
+                        model=llm_result.model,
+                        prompt_version=llm_result.prompt_version,
+                        raw_response=llm_result.raw_response,
+                        guard_status=llm_result.guard_status,
+                        context_truncated=llm_result.context_truncated,
+                        error=f"Evidence item references event_id '{item.event_id}' outside supplied context",
+                    ),
+                    None,
+                )
+            src_turn = turn_map.get(item.event_id)
+            if src_turn is not None:
+                in_orig = item.evidence_quote in src_turn.original_text
+                in_masked = item.evidence_quote in src_turn.masked_text
+                if not in_orig and not in_masked:
+                    return (
+                        LLMReviewResult(
+                            ai_status=AIStatus.INCONCLUSIVE,
+                            model=llm_result.model,
+                            prompt_version=llm_result.prompt_version,
+                            raw_response=llm_result.raw_response,
+                            guard_status=llm_result.guard_status,
+                            context_truncated=llm_result.context_truncated,
+                            error="Evidence item quote not found in source event or redaction mapping",
+                        ),
+                        None,
+                    )
+            if validated_span is None:
+                idx = transcript_text.find(item.evidence_quote)
+                if idx != -1:
+                    validated_span = (idx, idx + len(item.evidence_quote), item.evidence_quote)
+                elif src_turn is not None:
+                    end_pos = min(len(src_turn.original_text), len(item.evidence_quote))
+                    validated_span = (0, end_pos, item.evidence_quote)
+
     if payload.evidence_quote:
         idx = transcript_text.find(payload.evidence_quote)
-        if idx == -1:
+        in_context = False
+        if idx == -1 and context is not None:
+            for t in context.turns:
+                if payload.evidence_quote in t.original_text or payload.evidence_quote in t.masked_text:
+                    in_context = True
+                    break
+        if idx == -1 and not in_context:
             logger.warning("Rejected LLM output containing fabricated or cross-event evidence quote")
             return (
                 LLMReviewResult(
@@ -144,7 +195,10 @@ def validate_llm_result(
                 ),
                 None,
             )
-        validated_span = (idx, idx + len(payload.evidence_quote), payload.evidence_quote)
+        if idx != -1:
+            validated_span = (idx, idx + len(payload.evidence_quote), payload.evidence_quote)
+        elif validated_span is None:
+            validated_span = (0, len(payload.evidence_quote), payload.evidence_quote)
 
     if (
         policy_evidence_map
@@ -192,6 +246,8 @@ def aggregate_decision(
 
     # 2. Ambiguous deterministic NEEDS_REVIEW can NEVER be cleared to COMPLIANT by LLM SAFE!
     if det.status == AuditStatus.NEEDS_REVIEW:
+        if ai_stat == AIStatus.PENDING:
+            return AuditStatus.PENDING, AIStatus.PENDING
         if llm_result is None or ai_stat == AIStatus.DISABLED:
             return AuditStatus.NEEDS_REVIEW, AIStatus.DISABLED
         if ai_stat in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
@@ -201,6 +257,8 @@ def aggregate_decision(
         return AuditStatus.NEEDS_REVIEW, ai_stat
 
     # 3. Deterministic COMPLIANT
+    if ai_stat == AIStatus.PENDING:
+        return AuditStatus.PENDING, AIStatus.PENDING
     if guard_enabled:
         if guard_stat == "UNSAFE":
             return AuditStatus.NEEDS_REVIEW, ai_stat
@@ -289,6 +347,7 @@ def process_transcript_event(
     bundle: PolicyBundle,
     settings: Settings,
     llm_client: OllamaAuditClient | None = None,
+    defer_ai_review: bool = False,
 ) -> AuditRun:
     """Audit a single transcript event with short lock-free LLM execution and durable outbox."""
     started_perf = time.perf_counter()
@@ -427,19 +486,34 @@ def process_transcript_event(
         # ── PHASE 2: External LLM / Llama Guard inference OUTSIDE any database transaction/lock ──
         llm_result: LLMReviewResult | None = None
         validated_llm_span: tuple[int, int, str] | None = None
-        if det_result.needs_ai_review and settings.ai_enabled:
+        ai_mandatory = bool(getattr(settings, "ai_required", False) or settings.ai_enabled)
+        built_ctx = build_conversation_context(
+            call_id=current_turn.call_id,
+            current_turn=current_turn,
+            prior_turns=history,
+            findings=det_result.findings,
+            bundle=effective_bundle,
+            workflow_events=workflow_events,
+            max_turns=getattr(settings, "ai_max_context_turns", 12),
+            max_chars=settings.ai_max_input_chars,
+        )
+        if det_result.needs_ai_review and defer_ai_review and ai_mandatory:
+            llm_result = LLMReviewResult(
+                ai_status=AIStatus.PENDING,
+                model=getattr(settings, "ollama_context_model", None) or settings.ollama_model,
+                prompt_version=settings.ai_prompt_version,
+            )
+        elif det_result.needs_ai_review and ai_mandatory:
             client = llm_client or OllamaAuditClient(settings)
             flagged_ids = sorted({f.policy_id for f in det_result.findings})
-            flagged_spans = [(f.start_offset, f.end_offset) for f in det_result.findings]
-            evidence_snippets = [f.evidence_text for f in det_result.findings]
-            raw_llm = client.evaluate_ambiguous_turn(
-                speaker=current_turn.speaker.value,
-                text=current_turn.text,
-                flagged_policies=flagged_ids,
-                event_id=current_turn.event_id,
-                flagged_spans=flagged_spans,
-                evidence_snippets=evidence_snippets,
-            )
+            if hasattr(client, "evaluate_context"):
+                raw_llm = client.evaluate_context(built_ctx)
+            else:
+                raw_llm = client.evaluate_ambiguous_turn(
+                    speaker=current_turn.speaker.value,
+                    transcript_text=current_turn.text,
+                    flagged_policies=flagged_ids,
+                )
             policy_evidence_map: dict[str, list[str]] = {}
             for f in det_result.findings:
                 policy_evidence_map.setdefault(f.policy_id, []).append(f.evidence_text)
@@ -448,8 +522,9 @@ def process_transcript_event(
                 current_turn.text,
                 set(flagged_ids) if flagged_ids else set(det_result.policy_versions.keys()),
                 policy_evidence_map=policy_evidence_map or None,
+                context=built_ctx,
             )
-        elif not settings.ai_enabled:
+        elif not ai_mandatory:
             llm_result = LLMReviewResult(
                 ai_status=AIStatus.DISABLED,
                 model=None,
@@ -617,6 +692,30 @@ def process_transcript_event(
             )
         )
 
+    if ai_status == AIStatus.PENDING:
+        idem_key = (
+            f"{audit_run.audit_run_id}:{current_turn.event_id}"
+            f":{effective_bundle.bundle_version}:EVENT_CONTEXTUAL"
+        )
+        ai_task = AIReviewTask(
+            idempotency_key=idem_key,
+            call_id=current_turn.call_id,
+            audit_run_id=audit_run.audit_run_id,
+            event_id=current_turn.event_id,
+            source_event_ids=built_ctx.source_event_ids,
+            policy_bundle_version=effective_bundle.bundle_version,
+            policy_ids=sorted(
+                {f.policy_id for f in det_result.findings} or effective_bundle.contextual_policy_ids()
+            ),
+            review_purpose="EVENT_CONTEXTUAL",
+            context_digest=built_ctx.context_digest,
+            status="PENDING",
+            model_name=getattr(settings, "ollama_context_model", None) or settings.ollama_model,
+            prompt_version=settings.ai_prompt_version,
+        )
+        session.add(ai_task)
+        session.flush()
+
     db_event_ref = session.execute(
         select(TranscriptEvent).where(TranscriptEvent.event_id == event_id)
     ).scalar_one()
@@ -660,3 +759,135 @@ def process_transcript_event(
         },
     )
     return audit_run
+
+
+def evaluate_call_completion(
+    session: Session,
+    call_id: str,
+    bundle: PolicyBundle,
+    settings: Settings,
+    llm_client: OllamaAuditClient | None = None,
+) -> dict[str, object]:
+    """Explicit conversation-level validation across the final immutable event sequence."""
+    call = session.get(Call, call_id)
+    if call is None:
+        raise ValueError(f"Call '{call_id}' not found")
+
+    pinned_version = call.active_policy_version or bundle.bundle_version
+    effective_bundle = load_bundle_for_version(session, pinned_version)
+    conv_policy_ids = sorted(effective_bundle.conversation_level_policy_ids())
+
+    turns_rows = (
+        session.execute(
+            select(TranscriptEvent)
+            .where(TranscriptEvent.call_id == call_id)
+            .order_by(TranscriptEvent.sequence_number.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not turns_rows:
+        return {
+            "call_id": call_id,
+            "status": call.status,
+            "evaluated_policies": conv_policy_ids,
+            "created_tasks": 0,
+        }
+
+    turns = [
+        TranscriptTurn(
+            event_id=r.event_id,
+            call_id=r.call_id,
+            sequence_number=r.sequence_number,
+            speaker=Speaker(r.speaker),
+            text=r.text,
+            timestamp=r.event_timestamp,
+            metadata=r.metadata_json or {},
+        )
+        for r in turns_rows
+    ]
+    last_turn = turns[-1]
+    prior_turns = turns[:-1]
+    workflow_events = _load_trusted_workflow_events(session, call_id)
+    ctx = build_conversation_context(
+        call_id=call_id,
+        current_turn=last_turn,
+        prior_turns=prior_turns,
+        findings=[],
+        bundle=effective_bundle,
+        workflow_events=workflow_events,
+        max_turns=getattr(settings, "ai_max_context_turns", 50),
+        max_chars=settings.ai_max_input_chars,
+    )
+
+    last_run = (
+        session.execute(
+            select(AuditRun)
+            .where(AuditRun.call_id == call_id)
+            .order_by(AuditRun.completed_at.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if last_run is None:
+        return {
+            "call_id": call_id,
+            "status": call.status,
+            "evaluated_policies": conv_policy_ids,
+            "created_tasks": 0,
+        }
+
+    idem_key = f"{last_run.audit_run_id}:{last_turn.event_id}:{pinned_version}:CONVERSATION_COMPLETION"
+    existing_task = session.execute(
+        select(AIReviewTask).where(AIReviewTask.idempotency_key == idem_key)
+    ).scalar_one_or_none()
+    if existing_task is not None:
+        return {
+            "call_id": call_id,
+            "status": call.status,
+            "ai_task_id": existing_task.ai_task_id,
+            "task_status": existing_task.status,
+            "duplicate": True,
+        }
+
+    ai_mandatory = bool(getattr(settings, "ai_required", False) or settings.ai_enabled)
+    task = AIReviewTask(
+        idempotency_key=idem_key,
+        call_id=call_id,
+        audit_run_id=last_run.audit_run_id,
+        event_id=last_turn.event_id,
+        source_event_ids=ctx.source_event_ids,
+        policy_bundle_version=pinned_version,
+        policy_ids=conv_policy_ids,
+        review_purpose="CONVERSATION_COMPLETION",
+        context_digest=ctx.context_digest,
+        status="PENDING",
+        model_name=getattr(settings, "ollama_context_model", None) or settings.ollama_model,
+        prompt_version=settings.ai_prompt_version,
+    )
+    session.add(task)
+
+    if llm_client is not None and ai_mandatory:
+        raw_llm = llm_client.evaluate_context(ctx)
+        validated, _span = validate_llm_result(raw_llm, last_turn.text, set(conv_policy_ids), context=ctx)
+        if validated is not None:
+            task.contextual_verdict = validated.payload.verdict if validated.payload else validated.ai_status.value
+            task.confidence = validated.payload.confidence if validated.payload else None
+            task.inference_latency_ms = validated.latency_ms
+            if validated.ai_status in (AIStatus.FAILED, AIStatus.TIMEOUT, AIStatus.INCONCLUSIVE):
+                task.status = "INCONCLUSIVE"
+                task.error_message = validated.error
+            else:
+                task.status = "COMPLETED"
+            task.completed_at = datetime.now(UTC)
+
+    session.commit()
+    return {
+        "call_id": call_id,
+        "status": call.status,
+        "ai_task_id": task.ai_task_id,
+        "task_status": task.status,
+        "evaluated_policies": conv_policy_ids,
+        "duplicate": False,
+    }

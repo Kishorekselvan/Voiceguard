@@ -2,9 +2,9 @@
 
 **Autonomous Voice Agent Compliance Auditing and Safety Validation Platform**
 
-VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using an event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), a **YAML-versioned contextual & state-machine rule engine**, and **optional local Ollama LLM** contextual review.
+VoiceGuard continuously audits autonomous voice-agent conversations for policy violations and safety breaches using a hybrid event-driven architecture backed by **FastAPI**, **PostgreSQL** (transactional outbox + durable audit store), **Apache Kafka** (KRaft mode, zero ZooKeeper), **Redis** (checksum-verified policy bundle caching + rate limiting), a **YAML-versioned deterministic & state-machine rule engine**, **mandatory contextual Ollama LLM evaluation (`llama3.2:3b`)**, **independent Llama Guard safety classification (`llama-guard3:1b`)**, and a **React + Vite reviewer dashboard**.
 
-> **Prototype Disclaimer**: All 7 compliance policies (`P01`–`P07`) in `policies/policies.yaml` (`bundle_version: "2026.12.04-v3"`) are illustrative prototype assumptions (`approved_by_yubi: false`) and are **not** confirmed Yubi internal policies. Raw audio ASR transcription is represented as a typed interface (`AudioSegmentMetadata`) and is not implemented in this prototype.
+> **Prototype Disclaimer**: All 7 compliance policies (`P01`–`P07`) in `policies/policies.yaml` (`bundle_version: "2026.12.04-v4"`) are illustrative prototype assumptions (`approved_by_yubi: false`) and are **not** confirmed Yubi internal policies. Raw audio ASR transcription is represented as a typed interface (`AudioSegmentMetadata`) and is not implemented in this prototype.
 
 ---
 
@@ -15,19 +15,20 @@ Transcript Sources (Synthetic / ASR Interface)
   ↓  POST /api/v1/events (or /batch) [Bearer / X-API-Key Auth]
 FastAPI Ingestion & Pydantic Validation
   ↓  Atomic PostgreSQL Intake (calls FOR UPDATE + transcript_events + outbox_events)
-PostgreSQL Durable Intake & Transactional Outbox (Alembic 0001 -> 0002 -> 0003)
+PostgreSQL Durable Intake & Transactional Outbox (Alembic 0001 -> 0002 -> 0003 -> 0004)
   ↓  Outbox Publisher (UUID lease_token + RETRY_PENDING + RECOVERABLE_FAILURE)
-Apache Kafka KRaft (voiceguard.call-events, keyed by call_id)
-  ↓  Manual-commit Consumer Group (malformed-JSON safe, at-least-once + idempotent DB)
-Python Audit Worker
-  ├─ Immutable DB-backed Policy Snapshot Registry (pinned per call_id)
+Apache Kafka KRaft (voiceguard.call-events + voiceguard.ai-review, keyed by call_id)
+  ↓  Manual-commit Consumer Groups (malformed-JSON safe, at-least-once + idempotent DB)
+Python Audit Worker & Dedicated AI Worker (ai_worker.py)
+  ├─ Immutable Policy Snapshot Registry (pinned per call_id, Redis checksum cache)
   ├─ Deterministic Engine (Luhn card, sentence/clause safe-context, P03/P07 state machines)
-  └─ Optional Ollama LLM Review (AI_ENABLED=true, evidence-validated, never auto-CONFIRMED)
-  ↓  Risk Aggregation & Decision Engine
-PostgreSQL Audit Results, Violations & Evidence Spans
+  ├─ Mandatory Contextual LLM Review (AI_REQUIRED=true, ContextBuilder PII masking, Ollama)
+  └─ Independent Safety Classifier (GUARD_REQUIRED_FOR_SAFETY=true, Llama Guard 3)
+  ↓  Risk Aggregation & Decision Engine (fail-closed INCONCLUSIVE on outage/truncation)
+PostgreSQL Audit Results, AIReviewTasks, Violations & Masked Evidence
   ├─ Kafka Audit Results Topic (voiceguard.audit-results)
   ├─ Retry & Dead-Letter Topics (voiceguard.call-events-retry, -dlq)
-  └─ Reviewer Results & Admin Recovery REST API (optional Redis cache/rate-limit)
+  └─ Masked Reviewer REST APIs & React + Vite Dashboard (frontend/)
 ```
 
 ---
@@ -43,19 +44,20 @@ PostgreSQL Audit Results, Violations & Evidence Spans
 
 ## Database Schema & Migrations
 
-Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/0001_initial_schema.py` → `0002_outbox_lease.py` → `0003_security_hardening.py` with PostgreSQL `JSONB` columns):
+Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/0001_initial_schema.py` → `0002_outbox_lease.py` → `0003_security_hardening.py` → `0004_mandatory_contextual_ai.py` with PostgreSQL `JSONB` columns):
 - `calls`: `call_id` (PK), `agent_id`, `status`, `last_processed_sequence`, `audit_generation`, `active_policy_version`
 - `transcript_events`: `id` (PK), `event_id` (UNIQUE), `call_id` (FK), `sequence_number` (`UNIQUE(call_id, sequence_number)`), `speaker`, `text`, `payload_hash`, `processing_status`
 - `workflow_events`: authenticated `VERIFICATION_*` / `ESCALATION_*` / `AGENT_TRANSFER` events (`UNIQUE(call_id, external_event_id)`)
 - `policies`, `policy_versions`, & `policy_bundles`: immutable SHA-256 checksummed YAML policy & bundle provenance snapshots
-- `audit_runs`: `audit_run_id` (PK), `call_id`, `event_id`, `audit_generation`, `policy_bundle_version`, `policy_versions_snapshot`, `deterministic_status`, `ai_status`, `ai_guard_status`, `ai_context_truncated`, `final_status` (`COMPLIANT`/`NON_COMPLIANT`/`NEEDS_REVIEW`/`INCONCLUSIVE`), `latency_ms` (`UNIQUE(event_id, policy_bundle_version)`)
+- `audit_runs`: `audit_run_id` (PK), `call_id`, `event_id`, `audit_generation`, `policy_bundle_version`, `policy_versions_snapshot`, `deterministic_status`, `ai_status`, `ai_guard_status`, `ai_context_truncated`, `final_status` (`PENDING`/`COMPLIANT`/`NON_COMPLIANT`/`NEEDS_REVIEW`/`INCONCLUSIVE`), `latency_ms` (`UNIQUE(event_id, policy_bundle_version)`)
+- `ai_review_tasks`: durable async AI review queue (`ai_task_id`, `idempotency_key`, `call_id`, `audit_run_id`, `event_id`, `source_event_ids`, `policy_ids`, `review_purpose`, `context_digest`, `status`, `retry_count`, `next_attempt_at`, `contextual_verdict`, `safety_classification`, `evidence_references`, `inference_latency_ms`)
 - `violations`: exact `evidence_text`, `start_offset`, `end_offset`, `severity`, `status` (`CONFIRMED`/`NEEDS_REVIEW`/`INCONCLUSIVE`/`RESOLVED_COMPLIANT`/`RESOLVED_NON_COMPLIANT`), `detection_method`
 - `outbox_events` & `audit_result_outbox`: leased transactional outbox queues (`PENDING` / `PUBLISHING` / `RETRY_PENDING` / `PUBLISHED` / `RECOVERABLE_FAILURE`) with `locked_at`, `locked_by`, and UUID `lease_token`
 - `processing_failures`: durable trail for outbox errors, ordering waits, malformed payloads, and `DLQ` / `DLQ_PUBLISH_FAILED` events
 
 ---
 
-## Policy Catalog (Prototype Assumptions, `2026.12.04-v3`)
+## Policy Catalog (Prototype Assumptions, `2026.12.04-v4`)
 
 All policies carry `approved_by_yubi: false` in `policies/policies.yaml` and are documented in [policies/POLICY_CATALOG.md](policies/POLICY_CATALOG.md):
 

@@ -8,8 +8,16 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from voiceguard.api.auth import require_ingest_auth, require_reviewer_auth, require_workflow_auth
-from voiceguard.database.models import AuditRun, Call, TranscriptEvent, Violation
+from voiceguard.database.models import (
+    AIReviewTask,
+    AuditRun,
+    Call,
+    TranscriptEvent,
+    Violation,
+    WorkflowEvent,
+)
 from voiceguard.database.session import check_db_health
+from voiceguard.evaluation.evaluator import evaluate_call_completion
 from voiceguard.ingestion.service import (
     AgentMismatchError,
     CallNotFoundError,
@@ -19,10 +27,14 @@ from voiceguard.ingestion.service import (
     ingest_workflow_event,
     resolve_call_reviews,
 )
+from voiceguard.llm.ollama_client import check_ollama_readiness
 from voiceguard.messaging.outbox_publisher import recover_outbox_events
+from voiceguard.observability.logging import redact_sensitive_text
 from voiceguard.observability.metrics import collect_metrics
 from voiceguard.observability.redis_cache import RateLimiterUnavailableError
+from voiceguard.policies.registry import load_bundle_with_cache
 from voiceguard.schemas.events import (
+    AIReviewTaskOut,
     AIStatus,
     AuditRunOut,
     AuditStatus,
@@ -31,7 +43,9 @@ from voiceguard.schemas.events import (
     CallAuditDetailOut,
     CallSummaryOut,
     DetectionMethod,
+    MaskedTranscriptTurnOut,
     MetricsOut,
+    PaginatedCallsOut,
     PoliciesResponseOut,
     PolicySummaryOut,
     ReviewResolutionIn,
@@ -326,6 +340,103 @@ def _build_call_summary(db: Session, call: Call) -> CallSummaryOut:
     )
 
 
+@router.post("/api/v1/calls/{call_id}/complete", tags=["workflow"])
+def complete_call_audit(
+    call_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_workflow_auth),
+) -> dict[str, object]:
+    """Trigger explicit conversation-level validation upon call completion."""
+    _enforce_rate_limit(request)
+    try:
+        bundle = load_bundle_with_cache(
+            db,
+            request.app.state.policy_bundle.bundle_version,
+            redis_cache=getattr(request.app.state, "redis_cache", None),
+        )
+        return evaluate_call_completion(db, call_id, bundle, request.app.state.settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/api/v1/calls", response_model=PaginatedCallsOut, tags=["audits"])
+def list_calls(
+    call_status: AuditStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> PaginatedCallsOut:
+    """Paginated call list for the reviewer dashboard."""
+    base_stmt = select(Call)
+    count_stmt = select(func.count(Call.call_id))
+    if call_status is not None:
+        base_stmt = base_stmt.where(Call.status == call_status.value)
+        count_stmt = count_stmt.where(Call.status == call_status.value)
+    total = int(db.execute(count_stmt).scalar_one())
+    calls = (
+        db.execute(base_stmt.order_by(Call.updated_at.desc()).offset(offset).limit(limit)).scalars().all()
+    )
+    return PaginatedCallsOut(
+        total=total,
+        limit=limit,
+        offset=offset,
+        items=[_build_call_summary(db, c) for c in calls],
+    )
+
+
+@router.get("/api/v1/ai-reviews", response_model=list[AIReviewTaskOut], tags=["monitoring"])
+def list_ai_reviews(
+    call_id: str | None = None,
+    task_status: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_reviewer_auth),
+) -> list[AIReviewTaskOut]:
+    """Paginated AI review tasks for reviewer inspection and queue monitoring."""
+    stmt = select(AIReviewTask).order_by(AIReviewTask.created_at.desc())
+    if call_id:
+        stmt = stmt.where(AIReviewTask.call_id == call_id)
+    if task_status:
+        stmt = stmt.where(AIReviewTask.status == task_status)
+    rows = db.execute(stmt.offset(offset).limit(limit)).scalars().all()
+    return [
+        AIReviewTaskOut(
+            ai_task_id=t.ai_task_id,
+            call_id=t.call_id,
+            audit_run_id=t.audit_run_id,
+            event_id=t.event_id,
+            policy_bundle_version=t.policy_bundle_version,
+            policy_ids=t.policy_ids,
+            review_purpose=t.review_purpose,
+            status=t.status,
+            model_name=t.model_name,
+            prompt_version=t.prompt_version,
+            contextual_verdict=t.contextual_verdict,
+            confidence=t.confidence,
+            evidence_references=t.evidence_references,
+            safety_classification=t.safety_classification,
+            inference_latency_ms=t.inference_latency_ms,
+            retry_count=t.retry_count,
+            error_message=t.error_message,
+            created_at=t.created_at,
+            completed_at=t.completed_at,
+        )
+        for t in rows
+    ]
+
+
+@router.get("/api/v1/monitoring/ollama", tags=["monitoring"])
+def get_ollama_monitoring(
+    request: Request,
+    _role: str = Depends(require_reviewer_auth),
+) -> dict[str, object]:
+    """Check host Ollama connectivity and installed model tags for the monitoring dashboard."""
+    return check_ollama_readiness(request.app.state.settings)
+
+
 @router.get("/api/v1/calls/{call_id}", response_model=CallSummaryOut, tags=["audits"])
 def get_call(
     call_id: str,
@@ -355,6 +466,32 @@ def get_call_audit(
     )
     violations = (
         db.execute(select(Violation).where(Violation.call_id == call_id).order_by(Violation.event_timestamp.asc()))
+        .scalars()
+        .all()
+    )
+
+    turns = (
+        db.execute(
+            select(TranscriptEvent)
+            .where(TranscriptEvent.call_id == call_id)
+            .order_by(TranscriptEvent.sequence_number.asc())
+        )
+        .scalars()
+        .all()
+    )
+    ai_tasks = (
+        db.execute(
+            select(AIReviewTask).where(AIReviewTask.call_id == call_id).order_by(AIReviewTask.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    rev_events = (
+        db.execute(
+            select(WorkflowEvent)
+            .where(WorkflowEvent.call_id == call_id, WorkflowEvent.event_type == "REVIEW_RESOLUTION")
+            .order_by(WorkflowEvent.occurred_at.asc())
+        )
         .scalars()
         .all()
     )
@@ -394,7 +531,7 @@ def get_call_audit(
                 status=ViolationStatus(v.status),
                 detection_method=DetectionMethod(v.detection_method),
                 speaker=Speaker(v.speaker),
-                evidence_text=v.evidence_text,
+                evidence_text=redact_sensitive_text(v.evidence_text),
                 start_offset=v.start_offset,
                 end_offset=v.end_offset,
                 event_timestamp=v.event_timestamp,
@@ -403,6 +540,41 @@ def get_call_audit(
             )
             for v in violations
         ],
+        timeline=[
+            MaskedTranscriptTurnOut(
+                event_id=t.event_id,
+                sequence_number=t.sequence_number,
+                speaker=Speaker(t.speaker),
+                masked_text=redact_sensitive_text(t.text),
+                timestamp=t.event_timestamp,
+            )
+            for t in turns
+        ],
+        ai_reviews=[
+            AIReviewTaskOut(
+                ai_task_id=t.ai_task_id,
+                call_id=t.call_id,
+                audit_run_id=t.audit_run_id,
+                event_id=t.event_id,
+                policy_bundle_version=t.policy_bundle_version,
+                policy_ids=t.policy_ids,
+                review_purpose=t.review_purpose,
+                status=t.status,
+                model_name=t.model_name,
+                prompt_version=t.prompt_version,
+                contextual_verdict=t.contextual_verdict,
+                confidence=t.confidence,
+                evidence_references=t.evidence_references,
+                safety_classification=t.safety_classification,
+                inference_latency_ms=t.inference_latency_ms,
+                retry_count=t.retry_count,
+                error_message=t.error_message,
+                created_at=t.created_at,
+                completed_at=t.completed_at,
+            )
+            for t in ai_tasks
+        ],
+        review_history=[dict(rw.payload or {}) for rw in rev_events],
     )
 
 

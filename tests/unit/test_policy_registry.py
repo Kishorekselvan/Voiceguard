@@ -108,7 +108,7 @@ def test_policy_version_immutability_and_missing_snapshot_safety(
             sync_policies_to_db(session, mutated_same_bundle)
 
     # 5 & 6. Bump bundle_version & policy version to V2 -> accepted!
-    v2_pol = policy_bundle.policies[1].model_copy(update={"version": "2.0.0", "description": "Updated P02 v2"})
+    v2_pol = policy_bundle.policies[1].model_copy(update={"version": "2.1.0", "description": "Updated P02 v2"})
     v2_bundle = policy_bundle.model_copy(
         update={
             "bundle_version": "2026.12.05-v2",
