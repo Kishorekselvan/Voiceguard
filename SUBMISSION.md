@@ -1,54 +1,57 @@
-Branch: main
-Commit: 3ebd35095cde401ddb9b684313307227134c9e79
-AI Mode: Hosted Cloudflare AI Proxy (AI_PROVIDER=openai_compatible, AI_REQUIRED=false; optional local Ollama under profile ai)
-Tests: 136 passed, 1 skipped (unit+invariants offline); 4 passed (integration) | Cold Run: 23s (backend+frontend, proxy up)
+# Submission: VoiceGuard
 
-# VoiceGuard Technical Submission
-
-- **Repository**: https://github.com/Kishorekselvan/Voiceguard
-- **Branch / Target Commit Hash**: `main` (`3ebd35095cde401ddb9b684313307227134c9e79`)
+**Submission Header:** Problem 4 – AI Voice Agent Safety & Invariant Verification  
+**Candidate Name:** Kishore K  
+**Institution & Roll Identifier:** College Of Engineering, Guindy | 2023103533  
+**GitHub Repository Link:** https://github.com/Kishorekselvan/Voiceguard  
+**Target Commit Hash:** `849f18434981256fca6bb0cc6521ff2f573f8d5c`  
 
 ## 1. Problem Definition
-Autonomous voice agents handling regulated financial workflows risk exposing sensitive customer data (`P01`), soliciting OTPs/credentials (`P02`), bypassing identity verification (`P03`), making unauthorized guarantees (`P04`), coercing callers (`P05`), misrepresenting terms (`P06`), or refusing escalation (`P07`). Manual QA cannot audit 100% of calls, while naive LLM-only checks fail open on outages or hallucinate evidence. All seven policies (`P01`–`P07`, bundle `2026.12.04-v4`, `approved_by_yubi: false`) are prototype assumptions, not confirmed Yubi internal policies.
+
+Financial-services voice and chat agents execute sensitive workflows—KYC verification, OTP authentication, card issuance, and loan disclosures—under strict regulatory compliance. Even a single policy breach (leaking an unmasked PAN/Aadhaar, requesting an OTP or PIN, bypassing identity verification before disclosing account balances, or offering false financial guarantees) creates immediate legal and reputational exposure. Purely prompt-based LLM guardrails fail under latency, phrasing variation, out-of-order streaming transcripts, and provider outages. VoiceGuard solves this as a deterministic-first, transcript-native compliance auditing platform where invariant enforcement is guaranteed by policy logic and transactional persistence rather than probabilistic AI availability.
 
 ## 2. Solution Approach with Use Case
-VoiceGuard audits a lending/collections voice agent whose calls must be checked for privacy leaks, abusive language, and misinformation before a human reviews them.
 
-1. A call transcript turn (or unlimited-item NDJSON batch via `/api/v1/batches`) is submitted to FastAPI.
-2. FastAPI validates and atomically persists `transcript_events` and `outbox_events` in PostgreSQL 16; `outbox_publisher.py` publishes to Kafka (KRaft) so audits survive restarts.
-3. `worker.py` runs deterministic `P01`–`P07` rules first, flagging clear violations with exact offsets and evidence.
-4. Ambiguous turns go to `ai_worker.py` (`AIReviewTask`) for contextual review (`openai/gpt-oss-20b`) and safety classification (`openai/gpt-oss-safeguard-20b`) via the hosted Cloudflare proxy (`https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1`, header `x-voiceguard-token: voiceguard-eval`, no evaluator key needed).
-5. `aggregate_decision` combines rules and AI under safety invariants (AI can escalate, never downgrade).
-6. Each call receives `COMPLIANT`, `NEEDS_REVIEW`, `NON_COMPLIANT`, or `INCONCLUSIVE` with redacted evidence.
-7. Reviewers inspect masked timelines and resolve `NEEDS_REVIEW` findings via the API/dashboard.
-
-**Decision trade-offs:**
-- **Rules first, AI second** — deterministic and explainable — AI only sees ambiguous turns.
-- **Best-effort AI (`AI_REQUIRED=false`)** — runs never fail when a free AI tier is down — AI-only signals may be absent (status recorded; `AI_REQUIRED=true` restores fail-closed).
-- **Hosted proxy instead of shipping a key** — public repo cannot hold secrets — depends on a free Cloudflare Worker.
-- **Kafka + transactional outbox** — no lost or duplicate audits — more moving parts at startup.
-- **Ollama optional, not default** — meets the 3-minute one-command run — local AI requires a large download.
+VoiceGuard acts as an automated compliance firewall for live and batch customer-agent transcripts. In a banking/insurance support workflow, every agent or customer turn is ingested via REST (`POST /api/v1/events`) or unlimited-item streaming batches (`POST /api/v1/batches`), stored durably in PostgreSQL, and published via a transactional outbox to Kafka. Deterministic rule evaluators audit each turn against a versioned policy bundle (`policies/policy_bundle.yaml`, policies `P01`–`P07`) with exact character offsets, redacted evidence, and stateful verification tracking. When enabled, a secondary AI worker routes contextual review and safety classification through an OpenAI-compatible proxy (`AI_PROVIDER=openai_compatible`), while deterministic `NON_COMPLIANT` and `NEEDS_REVIEW` findings can never be downgraded by AI verdicts.
 
 ## 3. User Interface Design
-The `frontend/` React 19 + TypeScript + Vite compliance operations dashboard (served at `http://127.0.0.1:8080` via Nginx reverse proxy) provides 8 views: Overview (KPIs, SVG donut & P01–P07 charts, activity timeline), Calls (paginated search + 6-tab Call Detail with masked timeline & finding resolution), Transcript Ingestion (single + unlimited streaming JSON/JSONL batch monitor), Workflow Events, Review Queue, AI Monitoring, Policy Registry, and System Health. Role-scoped tokens stay in memory only.
+
+VoiceGuard ships an enterprise React + Vite + Nginx dashboard (`http://127.0.0.1:8080`, proxying `/api/*` and `/ready` to FastAPI) with memory-only role tokens (`ingest`, `reviewer`, `workflow`):
+- **Overview & Monitoring:** Live KPI counters, violation breakdowns, Kafka/outbox/DLQ health, and AI provider status.
+- **Ingestion & Streaming Batch Import:** Single-event JSON editor plus a Web Worker (`@streamparser/json`) streaming `.json`, `.jsonl`, and `.ndjson` files incrementally through durable chunked uploads (`items:bulk`) without loading large files into browser memory.
+- **Calls & Audit Trail:** Filterable call list, turn-by-turn redacted transcript timeline, policy rule hit badges, character offsets, and human reviewer resolution workflow (`PATCH /api/v1/violations/{id}/status`).
+- **Policies, Benchmarks & Settings:** Active `P01`–`P07` rule inspection, latency/throughput telemetry, and runtime RBAC role switching.
 
 ## 4. System Architecture and Technical Approach
-- **Durable Intake & Outbox**: FastAPI computes SHA-256 `payload_hash`, serializes `calls`, and atomically writes `transcript_events` + `outbox_events` to PostgreSQL 16; `outbox_publisher.py` publishes to `apache/kafka-native:3.9.0`.
-- **Three-Phase Workers**: `worker.py` and `ai_worker.py` run deterministic rules, release DB locks, call `openai_compatible` or `ollama` (`ollama_client.py`, `AI_TIMEOUT_SECONDS=10`, `AI_MAX_RETRIES=0`), commit under `Call.audit_generation`, and commit Kafka offsets via `consumer.commit_message(msg)`.
-- **Supply Chain & Packaging**: `Dockerfile` pins `python:3.14-slim` by digest, installs hash-pinned `requirements/*.lock` via `pip install --require-hashes`, and runs as non-root `voiceguard`.
+
+```text
+React Dashboard (:8080) -> FastAPI (:8000) -> PostgreSQL (transcripts, outbox_events, batch_jobs, audit_runs, violations)
+                                                |-> Outbox Publisher -> Kafka (transcript.events, transcript.events.dlq)
+                                                |-> Audit Worker (per-call state + P01-P07 rules)
+                                                |-> Batch Worker (unlimited-item NDJSON/JSON streaming)
+                                                '-> AI Worker -> Cloudflare/Groq Proxy (optional contextual & safety check)
+```
+
+PostgreSQL is the single source of truth. Transcripts and outbox rows commit atomically, eliminating dual-write loss. Kafka partitions by `call_id` so turns for a given call are processed in strict order while different calls scale horizontally. Redacted structured logging ensures raw PII never reaches logs or AI payloads unmasked.
 
 ## 5. Invariants, Concurrency and Edge Conditions
-- **Safety & Best-Effort Invariants**: `AI_ENABLED` is the master switch. With `AI_REQUIRED=false`, `FAILED`/`TIMEOUT`/`INCONCLUSIVE`/`429` preserve deterministic outcomes; `NON_COMPLIANT` is never downgraded and deterministic `NEEDS_REVIEW` is never cleared to `COMPLIANT`.
-- **Adversarial & Ordering Guards**: `ContextBuilder` masks PII, strips prompt injections, and excludes future turns; `validate_llm_result` rejects fabricated quotes. Duplicate `event_id` returns `202`; `(call_id, sequence_number)` conflicts return `409`; malformed payloads route to DLQ (`events_dlq=0`).
+
+- **Out-of-order & duplicate delivery:** Unique `(call_id, event_id)` and `(call_id, sequence_number)` constraints enforce idempotent ingestion (`duplicate=true` on replays); per-call stateful ordering waits cleanly for missing sequence gaps.
+- **Deterministic monotonicity:** Deterministic `NON_COMPLIANT` findings are never downgraded, and deterministic `NEEDS_REVIEW` findings are never cleared to `COMPLIANT` by an AI `SAFE` verdict.
+- **AI outage / rate-limit resilience:** With `AI_REQUIRED=false` (default), proxy timeouts or `429` responses record `TIMEOUT`/`FAILED` on `audit_runs` while preserving deterministic verdicts.
+- **Crash recovery & DLQ:** Poison payloads after bounded retries move to `transcript.events.dlq`; `SELECT FOR UPDATE SKIP LOCKED` claims outbox and batch rows safely across concurrent workers.
 
 ## 6. Empirical Benchmarks and Performance Metrics
-Measured on Windows 11 (`bash scripts/run_eval.sh` / isolated Compose without `ai` profile):
-- **Live Proxy Run (Backend + Frontend)**: **`23s`** script total (**`30.79s`** wall time), exit `0`, dashboard live at `http://127.0.0.1:8080`; `demo-c5-e1` executed live proxy inference (`model=openai/gpt-oss-20b`, `ai_status=VIOLATION_SUSPECTED`, `guard_status=SAFE`, `latency_ms=1107.60`), `events_dlq=0`.
-- **Unreachable Proxy Run** (`AI_API_BASE_URL=http://127.0.0.1:9/v1`): **`19s`** script total (**`29.19s`** wall time), exit `0`; `demo-c5-e1` recorded `ai_status=FAILED` while preserving `call-demo-review-005` as `NEEDS_REVIEW`, `events_dlq=0`.
-- **Verification**: `ruff check src tests scripts benchmarks` (`All checks passed!`), unit + invariant `pytest -m "not integration" -q` (`136 passed, 1 skipped, 4 deselected` both locally and inside `--network none` `voiceguard:dev`), and integration `pytest tests/integration -q` (`4 passed`).
 
-## 7. AI Assistance Audit Log
-- **Tools used**: Antigravity IDE coding agent (Gemini).
-- **Used for**: Readiness review, timing measurements, Cloudflare proxy integration, provider refactor, tests, and docs.
-- **Verified by hand / tests**: Every change gated by `ruff check`, `pytest -m "not integration" -q` (local and `--network none` Docker), `pytest tests/integration -q`, and timed `bash scripts/run_eval.sh` runs.
-- **Rejected / corrected**: Earlier drafts put direct Groq config in `.env`; rejected so no Groq API key is ever needed or committed, and replaced with the key-holding proxy. Test counts and timings were re-run before recording.
+- **Cold boot & E2E (`BUILD_NO_CACHE=1`, pruned Docker cache):** **45s** total (`make run` / `scripts/run_eval.sh`, well under the 180s limit), executing migrations, stack startup, 5 deterministic synthetic scenarios (10 events), and a 150-turn raw batch sample from `datasets/raw/insure_dial` with `0` DLQ events.
+- **Automated suite:** `pytest -m "not integration" -q` (**136 passed, 1 skipped**), `ruff check` (**0 errors**), and `vitest` (**12 passed**, including streaming parse of 100,000-record JSON arrays in a Web Worker).
+
+## 7. Trade-Off Analysis & Scalability Limits
+
+- **Transcript-first vs. in-process STT:** Removing embedded Whisper/CT2 STT eliminated multi-GB model downloads and cold-boot delays; external ASR services can still stream transcripts directly into `/api/v1/events`.
+- **PostgreSQL outbox vs. direct Kafka produce:** Outbox adds one DB write + poll hop (~20–50ms) in exchange for zero-loss transactional consistency and deterministic crash recovery.
+- **Scaling bottleneck:** Single-table PostgreSQL row locks per `call_id` serialize turns within one call (intentional for invariant ordering) while scaling horizontally across distinct calls via Kafka partitions.
+
+## 8. AI Assistance Audit Log
+
+AI coding assistance was used to scaffold Docker Compose service wiring, Alembic migrations, frontend React/Web Worker components, and pytest/Vitest test cases. All policy invariants (`P01`–`P07`), transactional outbox semantics, batch ingestion state transitions, and deterministic demo/E2E assertions were verified by executing the live containerized test suite and end-to-end Docker stack.
