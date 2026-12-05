@@ -190,10 +190,10 @@ class TranscriptEventIn(BaseModel):
 
 
 class TranscriptEventBatchIn(BaseModel):
-    """Partial-success batch ingestion payload accepting heterogeneous items for per-item outcomes."""
+    """Partial-success batch ingestion payload accepting an arbitrary number of items."""
 
     model_config = ConfigDict(extra="forbid")
-    events: list[dict[str, Any]] = Field(..., min_length=1, max_length=500)
+    events: list[dict[str, Any]] = Field(..., min_length=1)
 
 
 class TranscriptEventAck(BaseModel):
@@ -479,3 +479,110 @@ class MetricsOut(BaseModel):
     ai_avg_latency_ms: float = 0.0
     policy_violation_counts: dict[str, int] = Field(default_factory=dict)
     audit_completion_pct: float = 100.0
+
+
+class BatchStatus(StrEnum):
+    CREATED = "CREATED"
+    RECEIVING = "RECEIVING"
+    READY = "READY"
+    QUEUED = "QUEUED"
+    PROCESSING = "PROCESSING"
+    COMPLETED = "COMPLETED"
+    COMPLETED_WITH_ERRORS = "COMPLETED_WITH_ERRORS"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class BatchItemStatus(StrEnum):
+    RECEIVED = "RECEIVED"
+    VALIDATING = "VALIDATING"
+    VALIDATED = "VALIDATED"
+    QUEUED = "QUEUED"
+    INGESTING = "INGESTING"
+    ACCEPTED = "ACCEPTED"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+    REJECTED = "REJECTED"
+    RETRY_PENDING = "RETRY_PENDING"
+    FAILED = "FAILED"
+
+
+class BatchCreateOut(BaseModel):
+    batch_id: str
+    status: BatchStatus
+    source_type: str
+    created_at: datetime
+
+
+class BatchItemAddOut(BaseModel):
+    batch_item_id: str
+    batch_id: str
+    item_index: int
+    source_line: int | None = None
+    event_id: str | None = None
+    call_id: str | None = None
+    status: BatchItemStatus
+    duplicate: bool = False
+    error_message: str | None = None
+
+
+class BatchBulkImportOut(BaseModel):
+    batch_id: str
+    lines_processed: int
+    validated: int
+    duplicates: int
+    rejected: int
+    total_received: int
+    sample_errors: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class BatchStatusOut(BaseModel):
+    batch_id: str
+    status: BatchStatus
+    source_type: str
+    total_received: int
+    validated_count: int
+    queued_count: int
+    processing_count: int
+    accepted_count: int
+    duplicate_count: int
+    rejected_count: int
+    failed_count: int
+    retryable_count: int
+    progress_pct: float
+    created_at: datetime
+    finalized_at: datetime | None = None
+    completed_at: datetime | None = None
+    updated_at: datetime
+
+
+class BatchItemOut(BaseModel):
+    batch_item_id: str
+    batch_id: str
+    item_index: int
+    source_line: int | None = None
+    event_id: str | None = None
+    call_id: str | None = None
+    status: BatchItemStatus
+    duplicate: bool
+    retry_count: int
+    retryable: bool
+    text_preview: str | None = None
+    error_message: str | None = None
+    outbox_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PaginatedBatchItemsOut(BaseModel):
+    batch_id: str
+    limit: int
+    after_index: int
+    next_after_index: int | None = None
+    has_more: bool
+    items: list[BatchItemOut]
+
+
+class BatchRetryOut(BaseModel):
+    batch_id: str
+    retried_count: int
+    status: BatchStatus

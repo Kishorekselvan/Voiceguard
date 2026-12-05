@@ -99,11 +99,6 @@ services:
       OLLAMA_GUARD_MODEL: ${OLLAMA_GUARD_MODEL:-llama-guard3:1b}
       OLLAMA_GUARD_ENABLED: ${OLLAMA_GUARD_ENABLED:-true}
       KAFKA_TOPIC_AI_REVIEW: ${KAFKA_TOPIC_AI_REVIEW:-voiceguard.ai-review}
-      STT_ENABLED: ${STT_ENABLED:-true}
-      STT_PROVIDER: ${STT_PROVIDER:-faster-whisper}
-      STT_MODEL: ${STT_MODEL:-base}
-      STT_DEVICE: ${STT_DEVICE:-cpu}
-      STT_COMPUTE_TYPE: ${STT_COMPUTE_TYPE:-int8}
       REDIS_ENABLED: ${REDIS_ENABLED:-false}
       REDIS_URL: redis://redis:6379/0
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-20000}
@@ -128,6 +123,22 @@ services:
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       OUTBOX_POLL_INTERVAL_SECONDS: "0.25"
+
+  batch-worker:
+    image: voiceguard:local
+    restart: unless-stopped
+    command: ["python", "-m", "voiceguard.messaging.batch_worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
+      KAFKA_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      BATCH_WORKER_CHUNK_SIZE: ${BATCH_WORKER_CHUNK_SIZE:-100}
+      BATCH_WORKER_POLL_INTERVAL_SECONDS: ${BATCH_WORKER_POLL_INTERVAL_SECONDS:-0.25}
 
   worker:
     image: voiceguard:local

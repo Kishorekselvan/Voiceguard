@@ -350,3 +350,62 @@ class AIReviewTask(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BatchJob(Base):
+    """Durable logical batch job supporting arbitrary numbers of transcript items."""
+
+    __tablename__ = "batch_jobs"
+    __table_args__ = (Index("ix_batch_jobs_status_created", "status", "created_at"),)
+
+    batch_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="CREATED", nullable=False)
+    source_type: Mapped[str] = mapped_column(String(32), default="API", nullable=False)
+    total_received: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    validated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    queued_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processing_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    accepted_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duplicate_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    retryable_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), default="ingest", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class BatchItem(Base):
+    """Individual transcript item inside a durable BatchJob."""
+
+    __tablename__ = "batch_items"
+    __table_args__ = (
+        Index("ix_batch_items_batch_index", "batch_id", "item_index"),
+        Index("ix_batch_items_batch_status", "batch_id", "status"),
+        Index("ix_batch_items_batch_call", "batch_id", "call_id"),
+    )
+
+    batch_item_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    batch_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("batch_jobs.batch_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    item_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    event_id: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    call_id: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="RECEIVED", nullable=False)
+    duplicate: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    retryable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    raw_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    outbox_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )

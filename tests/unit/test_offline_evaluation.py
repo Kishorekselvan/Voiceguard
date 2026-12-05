@@ -11,7 +11,6 @@ from voiceguard.evaluation.evaluation_runner import OfflineEvaluationRunner
 from voiceguard.evaluation.report_generator import write_evaluation_reports
 from voiceguard.llm.ollama_client import OllamaAuditClient
 from voiceguard.policies.registry import load_policy_bundle
-from voiceguard.stt.service import FasterWhisperSTTService, TranscriptionResult, TranscriptionSegment
 
 
 def _eval_settings(**overrides) -> Settings:
@@ -89,58 +88,22 @@ def test_icfd_adapter_conversation_and_streaming_chunk() -> None:
     assert "domain:ecommerce_marketplace" in chunk.unmapped_labels
 
 
-def test_nemotron_adapter_with_optional_stt_and_failure_visibility(tmp_path: Path) -> None:
-    audio_dir = tmp_path / "audio"
-    audio_dir.mkdir()
-    wav_file = audio_dir / "sample1.wav"
-    wav_file.write_bytes(b"RIFFfake")
-
-    class _StubSTT(FasterWhisperSTTService):
-        def transcribe_file(self, _audio_path):
-            return TranscriptionResult(
-                transcript="I hate you and will hurt you.",
-                segments=[TranscriptionSegment(start=0.0, end=1.5, text="I hate you and will hurt you.")],
-                language="en",
-                model="base",
-                status="completed",
-            )
-
-    adapter = NemotronAudioAdapter(stt_service=_StubSTT(_eval_settings()), use_stt=True)
+def test_nemotron_adapter_transcript_only_normalization(tmp_path: Path) -> None:
+    adapter = NemotronAudioAdapter()
     sample = adapter.normalize_record(
         {
             "_dataset_root": str(tmp_path),
             "id": "nem-1",
-            "prompt": "",
+            "prompt": "I hate you and will hurt you.",
             "response": "",
             "prompt_label": "unsafe",
             "response_label": "",
             "violated_categories": "Violence, Criminal Planning/Confessions",
-            "audio_filename": "sample1.wav",
         }
     )
     assert sample.ground_truth_violation is True
     assert sample.mapped_policies == ["P05"]
     assert sample.unmapped_labels == ["Criminal Planning/Confessions"]
-    assert sample.stt_error is None
-
-    # STT failure stays visible
-    class _FailSTT(FasterWhisperSTTService):
-        def transcribe_file(self, _audio_path):
-            return TranscriptionResult(
-                transcript="", segments=[], model="base", status="failed", error="decode error"
-            )
-
-    fail_adapter = NemotronAudioAdapter(stt_service=_FailSTT(_eval_settings()), use_stt=True)
-    s2 = fail_adapter.normalize_record(
-        {
-            "_dataset_root": str(tmp_path),
-            "id": "nem-2",
-            "prompt": "fallback text",
-            "prompt_label": "safe",
-            "audio_filename": "sample1.wav",
-        }
-    )
-    assert s2.stt_error == "decode error"
 
 
 def test_offline_runner_isolation_ai_fail_closed_and_reports(tmp_path: Path) -> None:

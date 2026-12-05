@@ -190,7 +190,28 @@ docker compose exec -T outbox python -m voiceguard.messaging.outbox_publisher --
 docker compose --profile redis down -v
 ```
 
-Example authenticated ingestion request:
+### Durable Unlimited-Item Batch Ingestion (Transcript-Only)
+VoiceGuard's input boundary is **transcript text** (`TranscriptEventIn`) plus **authenticated workflow events** (`WorkflowEventIn`); raw audio/STT is not supported. Logical batches have **no fixed item-count limit** (supporting 1, 1,000, 100,000+ items via bounded-memory NDJSON streaming and `batch-worker` chunked ingestion):
+
+- `POST /api/v1/batches` — Create a durable `BatchJob` (`CREATED`)
+- `POST /api/v1/batches/{batch_id}/items` — Add a single `TranscriptEventIn` item
+- `POST /api/v1/batches/{batch_id}/items:bulk` — Stream `application/x-ndjson` incrementally (`BATCH_STREAM_FLUSH_SIZE=100`, `BATCH_MAX_LINE_BYTES=65536`)
+- `POST /api/v1/batches/{batch_id}/finalize` — Idempotently queue validated items for `batch-worker`
+- `GET /api/v1/batches/{batch_id}` — Reconciled batch counts (`ACCEPTED` = durable intake; downstream Kafka/AI audit runs asynchronously)
+- `GET /api/v1/batches/{batch_id}/items?after_index=0&limit=50` — Cursor-paginated item inspection (`status`, `call_id` filters)
+- `POST /api/v1/batches/{batch_id}/retry` — Idempotently retry eligible `FAILED` / `RETRY_PENDING` items
+- `POST /api/v1/events/batch` — Backward-compatible JSON batch endpoint (fixed 500-item limit removed)
+
+Example PowerShell NDJSON streaming import:
+```powershell
+$h = @{ Authorization = "Bearer change-me-local-ingest-token" }
+$b = (Invoke-RestMethod -Method POST -Uri http://127.0.0.1:8080/api/v1/batches -Headers $h).batch_id
+$ndjson = (1..600 | ForEach-Object { '{"event_id":"b-ev-' + $_ + '","call_id":"b-call-' + ($_ % 50) + '","agent_id":"ag-1","timestamp":"2026-12-05T00:00:00Z","sequence_number":' + (($_ / 50) + 1 -as [int]) + ',"speaker":"agent","text":"Hello, please verify your DOB."}' }) -join "`n"
+Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:8080/api/v1/batches/$b/items:bulk" -Headers ($h + @{"Content-Type"="application/x-ndjson"}) -Body ($ndjson + "`n")
+Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:8080/api/v1/batches/$b/finalize" -Headers $h
+```
+
+Example authenticated single-event ingestion request:
 ```powershell
 curl.exe -X POST http://127.0.0.1:8000/api/v1/events `
   -H "Authorization: Bearer dev-ingest-token" `
@@ -202,7 +223,7 @@ curl.exe -X POST http://127.0.0.1:8000/api/v1/events `
 
 ## Testing & Verification Commands
 
-- **Dependencies**: Dependencies are pinned with hashes in `requirements/*.lock` (`runtime.lock`, `eval.lock`, `dev.lock`, `stt.lock`); these lockfiles are the source of truth, and `Dockerfile` / `Dockerfile.dev` install them with `pip install --require-hashes`.
+- **Dependencies**: Dependencies are pinned with hashes in `requirements/*.lock` (`runtime.lock`, `eval.lock`, `dev.lock`); these lockfiles are the source of truth, and `Dockerfile` / `Dockerfile.dev` install them with `pip install --require-hashes`.
 - **Verified Counts & Timings**: Unit + invariant: `136 passed, 1 skipped, 4 deselected` (local and offline `--network none` `voiceguard:dev`); integration: `4 passed`; cold `bash scripts/run_eval.sh`: `21s` (proxy up) / `19s` (proxy unreachable), exit `0`.
 
 ```powershell
@@ -243,5 +264,5 @@ Measured single-node prototype results (`benchmarks/reports/latest_benchmark.jso
 
 1. **Single-Broker Prototype**: Kafka RF=1 and single PostgreSQL instance are non-HA; dev tokens must be rotated before non-local use.
 2. **Prototype Policies**: Policies `P01`–`P07` (`2026.12.04-v3`) carry `approved_by_yubi: false`.
-3. **Text-Only Intake**: Real-time audio streaming / ASR integration (`AudioSegmentMetadata`) is future work.
+3. **Transcript-Only Intake**: VoiceGuard audits structured transcript turns and authenticated workflow events (no raw audio or speech-to-text module).
 4. **Hosted Cloudflare AI Proxy & Free-Tier Quotas**: Contextual compliance and safety classification default to the hosted Cloudflare AI proxy (`AI_PROVIDER=openai_compatible`, `AI_REQUIRED=false`), where the Groq API key resides exclusively in Worker secrets. Proxy free-tier limits (`429` rate limit) or outages fall back cleanly to deterministic audit results without blocking completion; optional local Ollama remains available under `profiles: ["ai"]` (`AI_PROVIDER=ollama`).

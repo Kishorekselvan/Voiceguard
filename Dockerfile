@@ -27,19 +27,6 @@ EXPOSE 8000
 
 CMD ["uvicorn", "voiceguard.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
-FROM runtime AS stt
-
-USER root
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-COPY requirements/stt.lock ./requirements/stt.lock
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --require-hashes -r requirements/stt.lock
-
-USER voiceguard
-
 FROM runtime AS dev
 
 USER root

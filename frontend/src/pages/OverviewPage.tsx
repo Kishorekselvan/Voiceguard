@@ -16,7 +16,7 @@ interface OverviewPageProps {
   onFilterCallsByStatus: (status: string) => void;
   onInspectCall: (callId: string) => void;
   onSelectPolicy: (policyId: string) => void;
-  onOpenIngestionTab: (tab: "single" | "batch" | "audio") => void;
+  onOpenIngestionTab: (tab: "single" | "batch") => void;
 }
 
 export function OverviewPage({
@@ -109,13 +109,6 @@ export function OverviewPage({
             onClick={() => onOpenIngestionTab("batch")}
           >
             Submit Batch
-          </button>
-          <button
-            type="button"
-            className="vg-btn vg-btn-secondary"
-            onClick={() => onOpenIngestionTab("audio")}
-          >
-            Upload Audio
           </button>
           <button
             type="button"

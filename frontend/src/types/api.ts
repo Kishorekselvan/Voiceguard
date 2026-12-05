@@ -217,3 +217,73 @@ export interface WorkflowEventAck {
   status: string;
   duplicate: boolean;
 }
+
+export interface BatchCreateOut {
+  batch_id: string;
+  status: string;
+  source_type: string;
+  created_at: string;
+}
+
+export interface BatchBulkImportOut {
+  batch_id: string;
+  lines_processed: number;
+  validated: number;
+  duplicates: number;
+  rejected: number;
+  total_received: number;
+  sample_errors: Array<{ line?: number; event_id?: string; error?: string }>;
+}
+
+export interface BatchStatusOut {
+  batch_id: string;
+  status: string;
+  source_type: string;
+  total_received: number;
+  validated_count: number;
+  queued_count: number;
+  processing_count: number;
+  accepted_count: number;
+  duplicate_count: number;
+  rejected_count: number;
+  failed_count: number;
+  retryable_count: number;
+  progress_pct: number;
+  created_at: string;
+  finalized_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+}
+
+export interface BatchItemOut {
+  batch_item_id: string;
+  batch_id: string;
+  item_index: number;
+  source_line: number | null;
+  event_id: string | null;
+  call_id: string | null;
+  status: string;
+  duplicate: boolean;
+  retry_count: number;
+  retryable: boolean;
+  text_preview: string | null;
+  error_message: string | null;
+  outbox_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaginatedBatchItemsOut {
+  batch_id: string;
+  limit: number;
+  after_index: number;
+  next_after_index: number | null;
+  has_more: boolean;
+  items: BatchItemOut[];
+}
+
+export interface BatchRetryOut {
+  batch_id: string;
+  retried_count: number;
+  status: string;
+}

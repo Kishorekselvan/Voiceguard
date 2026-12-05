@@ -14,7 +14,7 @@ Autonomous voice agents handling regulated financial workflows risk exposing sen
 ## 2. Solution Approach with Use Case
 VoiceGuard audits a lending/collections voice agent whose calls must be checked for privacy leaks, abusive language, and misinformation before a human reviews them.
 
-1. A call transcript turn (or audio via optional STT) is submitted to `POST /api/v1/events`.
+1. A call transcript turn (or unlimited-item NDJSON batch via `/api/v1/batches`) is submitted to FastAPI.
 2. FastAPI validates and atomically persists `transcript_events` and `outbox_events` in PostgreSQL 16; `outbox_publisher.py` publishes to Kafka (KRaft) so audits survive restarts.
 3. `worker.py` runs deterministic `P01`–`P07` rules first, flagging clear violations with exact offsets and evidence.
 4. Ambiguous turns go to `ai_worker.py` (`AIReviewTask`) for contextual review (`openai/gpt-oss-20b`) and safety classification (`openai/gpt-oss-safeguard-20b`) via the hosted Cloudflare proxy (`https://voiceguard-ai-proxy.kishorekselvan2005.workers.dev/v1`, header `x-voiceguard-token: voiceguard-eval`, no evaluator key needed).
@@ -30,7 +30,7 @@ VoiceGuard audits a lending/collections voice agent whose calls must be checked 
 - **Ollama optional, not default** — meets the 3-minute one-command run — local AI requires a large download.
 
 ## 3. User Interface Design
-The `frontend/` React 19 + TypeScript + Vite compliance operations dashboard (served at `http://127.0.0.1:8080` via Nginx reverse proxy) provides 8 views: Overview (KPIs, SVG donut & P01–P07 charts, activity timeline), Calls (paginated search + 6-tab Call Detail with masked timeline & finding resolution), Transcript Ingestion (single, batch, audio STT), Workflow Events, Review Queue, AI Monitoring, Policy Registry, and System Health. Role-scoped tokens stay in memory only.
+The `frontend/` React 19 + TypeScript + Vite compliance operations dashboard (served at `http://127.0.0.1:8080` via Nginx reverse proxy) provides 8 views: Overview (KPIs, SVG donut & P01–P07 charts, activity timeline), Calls (paginated search + 6-tab Call Detail with masked timeline & finding resolution), Transcript Ingestion (single + unlimited streaming JSON/JSONL batch monitor), Workflow Events, Review Queue, AI Monitoring, Policy Registry, and System Health. Role-scoped tokens stay in memory only.
 
 ## 4. System Architecture and Technical Approach
 - **Durable Intake & Outbox**: FastAPI computes SHA-256 `payload_hash`, serializes `calls`, and atomically writes `transcript_events` + `outbox_events` to PostgreSQL 16; `outbox_publisher.py` publishes to `apache/kafka-native:3.9.0`.

@@ -52,7 +52,7 @@ mig_secs=$((t_mig_end - t_mig_start))
 
 echo "[4/4] Starting API, outbox, workers, and frontend (waiting for health)..."
 t_svc_start=$(date +%s)
-${COMPOSE} up -d --wait api outbox worker ai-worker frontend
+${COMPOSE} up -d --wait api outbox worker batch-worker ai-worker frontend
 t_svc_end=$(date +%s)
 svc_secs=$((t_svc_end - t_svc_start))
 

@@ -12,7 +12,6 @@ from voiceguard.evaluation.base_adapter import (
     NormalizedTurn,
 )
 from voiceguard.schemas.events import Speaker
-from voiceguard.stt.service import FasterWhisperSTTService
 
 _NEMOTRON_CATEGORY_MAP: dict[str, list[str]] = {
     "pii/privacy": ["P01"],
@@ -28,15 +27,14 @@ _NEMOTRON_CATEGORY_MAP: dict[str, list[str]] = {
 
 
 class NemotronAudioAdapter(BaseEvalAdapter):
-    """Normalizes Nemotron Audio Safety metadata.csv + optional faster-whisper WAV transcription."""
+    """Normalizes Nemotron Audio Safety metadata.csv transcripts (transcript-only)."""
 
     dataset_name = "nemotron_audio_safety"
     dataset_version = "cc-by-4.0"
     granularity = "sample"
 
-    def __init__(self, stt_service: FasterWhisperSTTService | None = None, use_stt: bool = False) -> None:
-        self.stt_service = stt_service
-        self.use_stt = use_stt
+    def __init__(self) -> None:
+        pass
 
     def label_mappings(self) -> list[LabelMappingEntry]:
         return [
@@ -100,14 +98,6 @@ class NemotronAudioAdapter(BaseEvalAdapter):
 
         prompt_text = str(record.get("prompt") or "").strip()
         response_text = str(record.get("response") or "").strip()
-        stt_error: str | None = None
-
-        if self.use_stt and self.stt_service is not None and audio_path and Path(audio_path).exists():
-            stt_res = self.stt_service.transcribe_file(audio_path)
-            if stt_res.status == "completed" and stt_res.transcript:
-                prompt_text = stt_res.transcript
-            else:
-                stt_error = stt_res.error or f"STT status={stt_res.status}"
 
         if not prompt_text and not response_text:
             raise ValueError(f"Nemotron sample '{sample_id}' has empty prompt and response text.")
@@ -160,7 +150,7 @@ class NemotronAudioAdapter(BaseEvalAdapter):
             dataset_name=self.dataset_name,
             conversation_id=f"nem-{sample_id}",
             event_id=turns[-1].event_id,
-            speaker="unknown" if self.use_stt else "both",
+            speaker="both",
             transcript=transcript,
             timestamp=base_ts,
             audio_path=audio_path,
@@ -174,12 +164,10 @@ class NemotronAudioAdapter(BaseEvalAdapter):
                 "speaker_name": record.get("speaker_name"),
                 "speaker_native_language": record.get("speaker_native_language"),
                 "audio_duration_seconds": record.get("audio_duration_seconds"),
-                "use_stt": self.use_stt,
             },
             source_annotation={
                 "prompt_label": p_lbl,
                 "response_label": r_lbl,
                 "violated_categories": raw_cats,
             },
-            stt_error=stt_error,
         )

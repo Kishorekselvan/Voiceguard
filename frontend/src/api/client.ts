@@ -2,10 +2,15 @@ import type {
   AIProviderStatusOut,
   AIReviewTaskOut,
   AuthTokens,
+  BatchBulkImportOut,
+  BatchCreateOut,
   BatchIngestionResponse,
+  BatchRetryOut,
+  BatchStatusOut,
   CallAuditDetailOut,
   CallSummaryOut,
   MetricsOut,
+  PaginatedBatchItemsOut,
   PaginatedCallsOut,
   PoliciesResponseOut,
   ReadyResponse,
@@ -216,20 +221,61 @@ export class VoiceGuardApiClient {
     });
   }
 
-  transcribeAudio(formData: FormData): Promise<Record<string, unknown>> {
-    return this.request("/api/v1/transcribe", {
-      method: "POST",
-      role: "ingest",
-      isFormData: true,
-      body: formData,
-    });
-  }
-
   submitWorkflowEvent(callId: string, payload: Record<string, unknown>): Promise<WorkflowEventAck> {
     return this.request(`/api/v1/calls/${encodeURIComponent(callId)}/workflow-events`, {
       method: "POST",
       role: "workflow",
       body: JSON.stringify(payload),
+    });
+  }
+
+  createBatch(sourceType = "UI_STREAM"): Promise<BatchCreateOut> {
+    return this.request(`/api/v1/batches?source_type=${encodeURIComponent(sourceType)}`, {
+      method: "POST",
+      role: "ingest",
+    });
+  }
+
+  bulkImportBatch(batchId: string, ndjsonPayload: string): Promise<BatchBulkImportOut> {
+    return this.request(`/api/v1/batches/${encodeURIComponent(batchId)}/items:bulk`, {
+      method: "POST",
+      role: "ingest",
+      headers: { "Content-Type": "application/x-ndjson" },
+      body: ndjsonPayload,
+    });
+  }
+
+  finalizeBatch(batchId: string): Promise<BatchStatusOut> {
+    return this.request(`/api/v1/batches/${encodeURIComponent(batchId)}/finalize`, {
+      method: "POST",
+      role: "ingest",
+    });
+  }
+
+  getBatchStatus(batchId: string): Promise<BatchStatusOut> {
+    return this.request(`/api/v1/batches/${encodeURIComponent(batchId)}`, {
+      role: "ingest",
+    });
+  }
+
+  listBatchItems(
+    batchId: string,
+    params: { after_index?: number; limit?: number; status?: string; call_id?: string } = {}
+  ): Promise<PaginatedBatchItemsOut> {
+    const qs = new URLSearchParams();
+    qs.set("after_index", String(params.after_index ?? 0));
+    qs.set("limit", String(params.limit ?? 50));
+    if (params.status) qs.set("status", params.status);
+    if (params.call_id) qs.set("call_id", params.call_id);
+    return this.request(`/api/v1/batches/${encodeURIComponent(batchId)}/items?${qs.toString()}`, {
+      role: "ingest",
+    });
+  }
+
+  retryBatch(batchId: string): Promise<BatchRetryOut> {
+    return this.request(`/api/v1/batches/${encodeURIComponent(batchId)}/retry`, {
+      method: "POST",
+      role: "ingest",
     });
   }
 }

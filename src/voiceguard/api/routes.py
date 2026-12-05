@@ -1,12 +1,9 @@
 """FastAPI route definitions with auth protection, partial-success batching, workflow & readiness checks."""
 
-from dataclasses import asdict
-from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
 
 from confluent_kafka.admin import AdminClient
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,6 +20,17 @@ from voiceguard.database.models import (
 )
 from voiceguard.database.session import check_db_health
 from voiceguard.evaluation.evaluator import evaluate_call_completion
+from voiceguard.ingestion.batch_service import (
+    BatchNotFoundError,
+    BatchStateConflictError,
+    add_single_batch_item,
+    create_batch_job,
+    finalize_batch_job,
+    get_batch_status,
+    list_batch_items,
+    retry_failed_batch_items,
+    stream_bulk_batch_items,
+)
 from voiceguard.ingestion.service import (
     AgentMismatchError,
     CallNotFoundError,
@@ -43,13 +51,19 @@ from voiceguard.schemas.events import (
     AIStatus,
     AuditRunOut,
     AuditStatus,
+    BatchBulkImportOut,
+    BatchCreateOut,
     BatchIngestionResponse,
+    BatchItemAddOut,
     BatchItemResult,
+    BatchRetryOut,
+    BatchStatusOut,
     CallAuditDetailOut,
     CallSummaryOut,
     DetectionMethod,
     MaskedTranscriptTurnOut,
     MetricsOut,
+    PaginatedBatchItemsOut,
     PaginatedCallsOut,
     PoliciesResponseOut,
     PolicySummaryOut,
@@ -64,7 +78,6 @@ from voiceguard.schemas.events import (
     WorkflowEventAck,
     WorkflowEventIn,
 )
-from voiceguard.stt.service import AudioValidationError, FasterWhisperSTTService
 
 router = APIRouter()
 
@@ -715,73 +728,144 @@ def recover_outbox(
     return {"recovered_outbox_events": recovered}
 
 
-@router.post("/api/v1/transcribe", tags=["stt"])
-async def transcribe_audio(
+@router.post(
+    "/api/v1/batches",
+    response_model=BatchCreateOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["batches"],
+)
+def create_batch(
     request: Request,
-    file: UploadFile = File(...),
-    submit_to_audit: bool = Form(default=False),
-    call_id: str | None = Form(default=None),
-    event_id: str | None = Form(default=None),
-    agent_id: str = Form(default="audio-agent"),
-    sequence_number: int = Form(default=1),
-    speaker: str = Form(default="agent"),
+    source_type: str = Query(default="API", max_length=32),
+    db: Session = Depends(get_db),
+    role: str = Depends(require_ingest_auth),
+) -> BatchCreateOut:
+    _enforce_rate_limit(request)
+    return create_batch_job(db, created_by=role, source_type=source_type)
+
+
+@router.post(
+    "/api/v1/batches/{batch_id}/items",
+    response_model=BatchItemAddOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["batches"],
+)
+def add_batch_item(
+    batch_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
     _role: str = Depends(require_ingest_auth),
-) -> dict[str, Any]:
-    """Transcribe an uploaded audio file locally with faster-whisper and optionally submit to audit."""
+) -> BatchItemAddOut:
     _enforce_rate_limit(request)
-    stt_service: FasterWhisperSTTService = getattr(
-        request.app.state, "stt_service", FasterWhisperSTTService(request.app.state.settings)
-    )
-    data = await file.read()
     try:
-        result = stt_service.transcribe_bytes(data, file.filename)
-    except AudioValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        return add_single_batch_item(db, batch_id, payload)
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BatchStateConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    if result.status == "unavailable":
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=result.error or "STT unavailable"
+
+@router.post(
+    "/api/v1/batches/{batch_id}/items:bulk",
+    response_model=BatchBulkImportOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["batches"],
+)
+async def bulk_import_batch_items(
+    batch_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
+) -> BatchBulkImportOut:
+    _enforce_rate_limit(request)
+    settings = request.app.state.settings
+    try:
+        return await stream_bulk_batch_items(db, batch_id, request.stream(), settings)
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BatchStateConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/batches/{batch_id}/finalize",
+    response_model=BatchStatusOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["batches"],
+)
+def finalize_batch(
+    batch_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
+) -> BatchStatusOut:
+    _enforce_rate_limit(request)
+    try:
+        return finalize_batch_job(db, batch_id)
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BatchStateConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.get(
+    "/api/v1/batches/{batch_id}",
+    response_model=BatchStatusOut,
+    tags=["batches"],
+)
+def get_batch(
+    batch_id: str,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
+) -> BatchStatusOut:
+    try:
+        return get_batch_status(db, batch_id)
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get(
+    "/api/v1/batches/{batch_id}/items",
+    response_model=PaginatedBatchItemsOut,
+    tags=["batches"],
+)
+def get_batch_items(
+    batch_id: str,
+    after_index: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    item_status: str | None = Query(default=None, alias="status"),
+    call_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
+) -> PaginatedBatchItemsOut:
+    try:
+        return list_batch_items(
+            db,
+            batch_id,
+            after_index=after_index,
+            limit=limit,
+            status_filter=item_status,
+            call_id=call_id,
         )
-    if result.status == "timeout":
-        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=result.error or "STT timeout")
-    if result.status == "failed":
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=result.error or "STT failed")
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
-    ingestion_out: dict[str, Any] | None = None
-    if submit_to_audit:
-        if not result.transcript:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Empty transcript cannot be submitted to audit.",
-            )
-        try:
-            sp_enum = Speaker(speaker.strip().lower())
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="When submit_to_audit=true, speaker must be 'agent' or 'customer'.",
-            ) from exc
-        resolved_call_id = call_id or f"stt-{uuid4().hex[:12]}"
-        resolved_event_id = event_id or f"stt-ev-{uuid4().hex[:12]}"
-        ev_in = TranscriptEventIn(
-            event_id=resolved_event_id,
-            call_id=resolved_call_id,
-            agent_id=agent_id,
-            timestamp=datetime.now(UTC),
-            sequence_number=sequence_number,
-            speaker=sp_enum,
-            text=result.transcript,
-            metadata={"source": "stt", "extensions": {"stt_model": result.model, "language": result.language}},
-        )
-        try:
-            ing = ingest_transcript_event(db, ev_in, request.app.state.settings)
-            ingestion_out = asdict(ing)
-        except (DuplicateConflictError, AgentMismatchError) as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    return {
-        **result.model_dump(mode="json"),
-        "submitted_to_audit": bool(submit_to_audit and ingestion_out is not None),
-        "ingestion": ingestion_out,
-    }
+@router.post(
+    "/api/v1/batches/{batch_id}/retry",
+    response_model=BatchRetryOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["batches"],
+)
+def retry_batch(
+    batch_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    _role: str = Depends(require_ingest_auth),
+) -> BatchRetryOut:
+    _enforce_rate_limit(request)
+    try:
+        return retry_failed_batch_items(db, batch_id)
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

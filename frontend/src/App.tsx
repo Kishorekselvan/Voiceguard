@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, VoiceGuardApiClient } from "./api/client";
-import { AudioUploadPanel } from "./components/AudioUploadPanel";
 import { AuthScreen } from "./components/AuthScreen";
 import { Header } from "./components/Header";
 import { Sidebar } from "./components/Sidebar";
@@ -44,7 +43,7 @@ export default function App() {
   const [selectedCallDetail, setSelectedCallDetail] = useState<CallAuditDetailOut | null>(null);
   const [loadingCallDetail, setLoadingCallDetail] = useState(false);
   const [selectedPolicyId, setSelectedPolicyId] = useState<string | null>(null);
-  const [ingestionTab, setIngestionTab] = useState<"single" | "batch" | "audio">("single");
+  const [ingestionTab, setIngestionTab] = useState<"single" | "batch">("single");
 
   const [ready, setReady] = useState<ReadyResponse | null>(null);
   const [readyError, setReadyError] = useState("");
@@ -521,22 +520,21 @@ export default function App() {
                 addToast("success", `Event ${ack.event_id} accepted (HTTP 202).`);
                 return ack;
               }}
-              onIngestBatch={async (events) => {
-                const res = await client.ingestBatch(events);
-                addToast(
-                  res.rejected > 0 ? "info" : "success",
-                  `Batch processed: ${res.accepted} accepted, ${res.duplicates} duplicate, ${res.rejected} rejected.`
-                );
+              onCreateBatch={(sourceType) => client.createBatch(sourceType)}
+              onBulkImportBatch={(batchId, ndjson) => client.bulkImportBatch(batchId, ndjson)}
+              onFinalizeBatch={async (batchId) => {
+                const res = await client.finalizeBatch(batchId);
+                addToast("success", `Batch ${batchId.slice(0, 8)} finalized (${res.queued_count} queued).`);
+                return res;
+              }}
+              onGetBatchStatus={(batchId) => client.getBatchStatus(batchId)}
+              onListBatchItems={(batchId, params) => client.listBatchItems(batchId, params)}
+              onRetryBatch={async (batchId) => {
+                const res = await client.retryBatch(batchId);
+                addToast("info", `Retried ${res.retried_count} item(s) in batch ${batchId.slice(0, 8)}.`);
                 return res;
               }}
               onOpenCallDetail={(callId) => void openCallDetail(callId)}
-              audioTabContent={
-                <AudioUploadPanel
-                  hasIngestToken={!!tokens.ingest.trim()}
-                  onTranscribe={(fd) => client.transcribeAudio(fd)}
-                  onOpenCallDetail={(callId) => void openCallDetail(callId)}
-                />
-              }
             />
           )}
 

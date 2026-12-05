@@ -81,8 +81,15 @@ def test_alembic_fresh_and_incremental_upgrade(tmp_path: Path) -> None:
     cols = {col["name"] for col in inspector.get_columns("outbox_events")}
     assert {"locked_at", "locked_by", "lease_token"}.issubset(cols)
     tables = set(inspector.get_table_names())
-    assert {"workflow_events", "audit_result_outbox", "policy_bundles", "ai_review_tasks"}.issubset(tables)
+    assert {
+        "workflow_events",
+        "audit_result_outbox",
+        "policy_bundles",
+        "ai_review_tasks",
+        "batch_jobs",
+        "batch_items",
+    }.issubset(tables)
     with engine2.connect() as conn:
         ver_head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert ver_head == "0004_mandatory_ai"
+        assert ver_head == "0005_batch_ingestion"
     engine2.dispose()

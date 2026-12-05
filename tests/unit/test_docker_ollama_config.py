@@ -18,7 +18,7 @@ def test_docker_compose_uses_cloudflare_proxy_and_optional_ollama() -> None:
     # Single shared application image built only by api
     assert services["api"]["image"] == "voiceguard:local"
     assert "build" in services["api"]
-    for svc_name in ("migrate", "outbox", "worker", "ai-worker", "demo"):
+    for svc_name in ("migrate", "outbox", "worker", "batch-worker", "ai-worker", "demo"):
         assert services[svc_name]["image"] == "voiceguard:local"
         assert "build" not in services[svc_name]
 
