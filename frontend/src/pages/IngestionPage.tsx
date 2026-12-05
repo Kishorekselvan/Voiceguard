@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorState } from "../components/ui/CardsAndStates";
 import { ConfirmationDialog, FormField } from "../components/ui/OverlaysAndForms";
 import { StatusBadge } from "../components/ui/StatusBadge";
+import { detectImportFormat } from "../import/streamingParser";
+import {
+  StreamingImportController,
+  type ImportProgressSnapshot,
+} from "../import/uploadPipeline";
 import type {
   BatchBulkImportOut,
   BatchCreateOut,
@@ -37,8 +42,6 @@ const FORBIDDEN_META_KEYS = new Set([
   "handover_failed",
   "agent_transfer_authorized",
 ]);
-
-const STREAM_CHUNK_LINES = 250;
 
 interface SampleScenario {
   id: string;
@@ -148,80 +151,6 @@ function validateMetadataJson(raw: string): { parsed?: Record<string, unknown>; 
   return { parsed: obj as Record<string, unknown> };
 }
 
-interface PreviewRow {
-  line: number;
-  call_id: string;
-  event_id: string;
-  sequence_number: string;
-  speaker: string;
-  text: string;
-  error?: string;
-}
-
-function parsePastePreview(raw: string): {
-  mode: "ndjson" | "json" | "empty";
-  lineCount: number;
-  preview: PreviewRow[];
-  parseError: string;
-} {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { mode: "empty", lineCount: 0, preview: [], parseError: "" };
-  }
-
-  if (trimmed.startsWith("[") || trimmed.startsWith('{"events"')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.events) ? parsed.events : null;
-      if (!list) {
-        return {
-          mode: "json",
-          lineCount: 0,
-          preview: [],
-          parseError: 'JSON payload must be an array of events or {"events": [...]}.',
-        };
-      }
-      const preview: PreviewRow[] = list.slice(0, 15).map((ev: Record<string, unknown>, idx: number) => ({
-        line: idx + 1,
-        call_id: String(ev?.call_id || "-"),
-        event_id: String(ev?.event_id || "-"),
-        sequence_number: String(ev?.sequence_number ?? "-"),
-        speaker: String(ev?.speaker || "-"),
-        text: String(ev?.text || "").slice(0, 60),
-      }));
-      return { mode: "json", lineCount: list.length, preview, parseError: "" };
-    } catch {
-      return { mode: "json", lineCount: 0, preview: [], parseError: "Invalid JSON syntax." };
-    }
-  }
-
-  const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  const preview: PreviewRow[] = lines.slice(0, 15).map((line, idx) => {
-    try {
-      const ev = JSON.parse(line) as Record<string, unknown>;
-      return {
-        line: idx + 1,
-        call_id: String(ev?.call_id || "-"),
-        event_id: String(ev?.event_id || "-"),
-        sequence_number: String(ev?.sequence_number ?? "-"),
-        speaker: String(ev?.speaker || "-"),
-        text: String(ev?.text || "").slice(0, 60),
-      };
-    } catch {
-      return {
-        line: idx + 1,
-        call_id: "-",
-        event_id: "-",
-        sequence_number: "-",
-        speaker: "-",
-        text: line.slice(0, 60),
-        error: "Malformed JSON line",
-      };
-    }
-  });
-  return { mode: "ndjson", lineCount: lines.length, preview, parseError: "" };
-}
-
 interface IngestionPageProps {
   activeTab: "single" | "batch";
   hasIngestToken: boolean;
@@ -268,12 +197,12 @@ export function IngestionPage({
   const [singleError, setSingleError] = useState("");
   const [singleAck, setSingleAck] = useState<{ ack: TranscriptEventAck; submittedAt: string } | null>(null);
 
-  // Large Batch state (unlimited items via streaming NDJSON)
+  // Streaming Large Batch state
+  const controllerRef = useRef<StreamingImportController | null>(null);
   const [batchFile, setBatchFile] = useState<File | null>(null);
   const [batchRaw, setBatchRaw] = useState("");
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
-  const [batchUploading, setBatchUploading] = useState(false);
-  const [uploadProgressText, setUploadProgressText] = useState("");
+  const [importSnapshot, setImportSnapshot] = useState<ImportProgressSnapshot | null>(null);
   const [batchError, setBatchError] = useState("");
 
   // Durable Batch Monitoring state
@@ -286,10 +215,22 @@ export function IngestionPage({
   const [itemStatusFilter, setItemStatusFilter] = useState("");
   const [itemCallFilter, setItemCallFilter] = useState("");
 
+  useEffect(() => {
+    return () => {
+      controllerRef.current?.cancel();
+      controllerRef.current = null;
+    };
+  }, []);
+
   const metaValidation = useMemo(() => validateMetadataJson(metaRaw), [metaRaw]);
   const textLen = text.length;
   const textTrimmedLen = text.trim().length;
-  const pastePreview = useMemo(() => parsePastePreview(batchRaw), [batchRaw]);
+
+  const detectedFormat = useMemo(() => {
+    if (batchFile) return detectImportFormat(batchFile.name);
+    if (batchRaw.trim()) return detectImportFormat("pasted", batchRaw);
+    return null;
+  }, [batchFile, batchRaw]);
 
   const refreshBatchMonitor = useCallback(
     async (batchId: string, afterIdx = itemsAfterIndex) => {
@@ -367,131 +308,79 @@ export function IngestionPage({
     }
   };
 
-  const handleSelectBatchFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleSelectBatchFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
     setBatchFile(file);
+    setBatchRaw("");
     setBatchError("");
-    if (!file) return;
-    // Preview only the first 64 KB so huge files never blow up browser RAM
-    const sliceText = await file.slice(0, 65536).text();
-    if (file.size <= 65536) {
-      setBatchRaw(sliceText);
-    } else {
-      setBatchRaw("");
-    }
   };
 
-  const streamFileAsNdjsonChunks = async (batchId: string, file: File) => {
-    const isJsonArray = file.name.toLowerCase().endsWith(".json");
-    if (isJsonArray) {
-      // Standard JSON array file: parse and send in bounded NDJSON chunks without imposing any count cap
-      const fullText = await file.text();
-      const parsed = JSON.parse(fullText);
-      const list: unknown[] = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.events)
-        ? parsed.events
-        : [];
-      if (list.length === 0) {
-        throw new Error("JSON file contains no events.");
-      }
-      for (let i = 0; i < list.length; i += STREAM_CHUNK_LINES) {
-        const chunkLines = list.slice(i, i + STREAM_CHUNK_LINES).map((item) => JSON.stringify(item));
-        setUploadProgressText(
-          `Uploading items ${i + 1}–${Math.min(i + STREAM_CHUNK_LINES, list.length)} of ${list.length}...`
-        );
-        await onBulkImportBatch(batchId, chunkLines.join("\n") + "\n");
-      }
-      return;
-    }
+  const handleCancelImport = () => {
+    controllerRef.current?.cancel();
+  };
 
-    // Streaming NDJSON / JSONL via ReadableStream (bounded memory regardless of file size)
-    const reader = file.stream().getReader();
-    const decoder = new TextDecoder("utf-8");
-    let leftover = "";
-    let pendingLines: string[] = [];
-    let sentLines = 0;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      leftover += decoder.decode(value, { stream: true });
-      const parts = leftover.split(/\r?\n/);
-      leftover = parts.pop() ?? "";
-      for (const line of parts) {
-        if (line.trim()) pendingLines.push(line);
-        if (pendingLines.length >= STREAM_CHUNK_LINES) {
-          const payload = pendingLines.join("\n") + "\n";
-          sentLines += pendingLines.length;
-          pendingLines = [];
-          setUploadProgressText(`Streamed ${sentLines} lines...`);
-          await onBulkImportBatch(batchId, payload);
-        }
-      }
-    }
-    leftover += decoder.decode();
-    if (leftover.trim()) pendingLines.push(leftover);
-    if (pendingLines.length > 0) {
-      sentLines += pendingLines.length;
-      setUploadProgressText(`Streamed ${sentLines} lines...`);
-      await onBulkImportBatch(batchId, pendingLines.join("\n") + "\n");
-    }
+  const handleDownloadErrors = () => {
+    if (!importSnapshot || importSnapshot.recentErrors.length === 0) return;
+    const blob = new Blob([JSON.stringify(importSnapshot.recentErrors, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `voiceguard-import-errors-${importSnapshot.batchId || "log"}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleBatchConfirm = async () => {
     setBatchConfirmOpen(false);
-    setBatchUploading(true);
     setBatchError("");
-    setUploadProgressText("Creating durable batch job...");
+
+    const sourceFile =
+      batchFile ||
+      new File(
+        [batchRaw],
+        detectedFormat === "json" ? "pasted-events.json" : "pasted-events.ndjson",
+        { type: detectedFormat === "json" ? "application/json" : "application/x-ndjson" }
+      );
+    const fmt = detectImportFormat(sourceFile.name, batchFile ? undefined : batchRaw);
+
+    const controller = new StreamingImportController();
+    controllerRef.current = controller;
+
     try {
-      const created = await onCreateBatch(batchFile ? "UI_FILE_STREAM" : "UI_PASTE_STREAM");
-      setLookupBatchId(created.batch_id);
-
-      if (batchFile) {
-        await streamFileAsNdjsonChunks(created.batch_id, batchFile);
-      } else if (pastePreview.mode === "json") {
-        const parsed = JSON.parse(batchRaw.trim());
-        const list: unknown[] = Array.isArray(parsed) ? parsed : parsed.events;
-        for (let i = 0; i < list.length; i += STREAM_CHUNK_LINES) {
-          const chunk = list
-            .slice(i, i + STREAM_CHUNK_LINES)
-            .map((item) => JSON.stringify(item))
-            .join("\n");
-          setUploadProgressText(
-            `Uploading items ${i + 1}–${Math.min(i + STREAM_CHUNK_LINES, list.length)} of ${list.length}...`
-          );
-          await onBulkImportBatch(created.batch_id, chunk + "\n");
-        }
-      } else {
-        const lines = batchRaw
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        for (let i = 0; i < lines.length; i += STREAM_CHUNK_LINES) {
-          const chunk = lines.slice(i, i + STREAM_CHUNK_LINES).join("\n");
-          setUploadProgressText(
-            `Streaming lines ${i + 1}–${Math.min(i + STREAM_CHUNK_LINES, lines.length)} of ${lines.length}...`
-          );
-          await onBulkImportBatch(created.batch_id, chunk + "\n");
-        }
+      const finalized = await controller.runFileImport(sourceFile, fmt, {
+        createBatch: onCreateBatch,
+        bulkImportBatch: onBulkImportBatch,
+        finalizeBatch: onFinalizeBatch,
+        onProgress: (snap) => {
+          setImportSnapshot(snap);
+          if (snap.batchId) {
+            setLookupBatchId(snap.batchId);
+          }
+        },
+      });
+      if (finalized) {
+        setActiveBatch(finalized);
+        setItemsAfterIndex(0);
+        await refreshBatchMonitor(finalized.batch_id, 0);
       }
-
-      setUploadProgressText("Finalizing batch & scheduling durable ingestion...");
-      const finalized = await onFinalizeBatch(created.batch_id);
-      setActiveBatch(finalized);
-      setItemsAfterIndex(0);
-      await refreshBatchMonitor(created.batch_id, 0);
-      setUploadProgressText("");
     } catch (err) {
-      setBatchError(err instanceof Error ? err.message : "Batch submission failed.");
-      setUploadProgressText("");
+      setBatchError(err instanceof Error ? err.message : "Streaming batch import failed.");
     } finally {
-      setBatchUploading(false);
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
     }
   };
 
-  const canSubmitBatch =
-    hasIngestToken && !batchUploading && (!!batchFile || (pastePreview.lineCount > 0 && !pastePreview.parseError));
+  const isImporting =
+    importSnapshot?.phase === "parsing_and_uploading" || importSnapshot?.phase === "finalizing";
+  const canSubmitBatch = hasIngestToken && !isImporting && (!!batchFile || batchRaw.trim().length > 0);
+  const bytePct =
+    importSnapshot && importSnapshot.totalBytes > 0
+      ? Math.min(100, Math.round((importSnapshot.bytesRead / importSnapshot.totalBytes) * 100))
+      : 0;
 
   return (
     <div className="vg-page-stack">
@@ -527,7 +416,7 @@ export function IngestionPage({
           className={`vg-tab ${activeTab === "batch" ? "vg-tab-active" : ""}`}
           onClick={() => onTabChange("batch")}
         >
-          Large Batch Import (JSON / JSONL • Unlimited Items)
+          Large Batch Import (JSON / JSONL / NDJSON • Streaming)
         </button>
       </div>
 
@@ -730,108 +619,149 @@ export function IngestionPage({
       {activeTab === "batch" && (
         <div className="vg-page-stack">
           <section className="vg-card">
-            <h3>Streaming Transcript Batch Import (No Item Limit)</h3>
+            <h3>Memory-Bounded Streaming Import (JSON Array, JSONL, NDJSON)</h3>
             <p className="vg-muted">
-              Import an arbitrary number of transcript events via <code>.jsonl</code> / <code>.ndjson</code> streaming or
-              JSON array. Files are chunked into bounded {STREAM_CHUNK_LINES}-line windows and persisted durably via{" "}
-              <code>POST /api/v1/batches</code>.
+              Files are parsed incrementally in a background <strong>Web Worker</strong> (using{" "}
+              <code>@streamparser/json</code> for <code>.json</code> arrays and incremental UTF-8 line streaming for{" "}
+              <code>.jsonl</code>/<code>.ndjson</code>) with bounded 200-record windows and backpressure—no full-file{" "}
+              <code>JSON.parse</code> and no fixed item-count limit.
             </p>
 
-            {batchError && <ErrorState title="Batch Error" message={batchError} />}
-            {uploadProgressText && (
-              <div className="vg-proc-note" role="status">
-                {uploadProgressText}
-              </div>
-            )}
+            {batchError && <ErrorState title="Batch Import Error" message={batchError} />}
 
             <div className="vg-auth-form" style={{ marginTop: "1rem" }}>
               <FormField
-                label="Import JSONL / NDJSON / JSON File"
+                label="Select Transcript File (.json, .jsonl, .ndjson)"
                 htmlFor="batch-file"
-                hint="Large .jsonl / .ndjson files stream incrementally without loading all records into memory."
+                hint="Streams directly from disk via Web Worker without loading all records into browser RAM."
               >
                 <input
                   id="batch-file"
                   type="file"
-                  accept=".jsonl,.ndjson,.json,application/x-ndjson,application/json"
-                  onChange={(e) => void handleSelectBatchFile(e)}
+                  accept=".json,.jsonl,.ndjson,application/json,application/x-ndjson"
+                  onChange={handleSelectBatchFile}
+                  disabled={isImporting}
                 />
               </FormField>
 
               {batchFile && (
                 <div className="vg-muted">
-                  Selected file: <strong>{batchFile.name}</strong> ({(batchFile.size / 1024).toFixed(1)} KB)
+                  File: <strong>{batchFile.name}</strong> • Format: <code>{detectedFormat}</code> • Size:{" "}
+                  <strong>{(batchFile.size / 1024).toFixed(1)} KB</strong> ({batchFile.size.toLocaleString()} bytes)
                 </div>
               )}
 
               <FormField
-                label="Or Paste JSONL / JSON Events"
+                label="Or Paste JSON Array / JSONL / NDJSON"
                 htmlFor="batch-json"
-                error={pastePreview.parseError}
-                hint={
-                  batchFile && batchFile.size > 65536
-                    ? "Large file selected; streaming directly from disk on submit."
-                    : `${pastePreview.lineCount} event(s) detected (${pastePreview.mode})`
-                }
+                hint={detectedFormat && !batchFile ? `Detected format: ${detectedFormat}` : undefined}
               >
                 <textarea
                   id="batch-json"
-                  rows={7}
+                  rows={6}
                   value={batchRaw}
+                  disabled={isImporting}
                   onChange={(e) => {
                     setBatchFile(null);
                     setBatchRaw(e.target.value);
                   }}
-                  placeholder='{"event_id":"ev-1","call_id":"call-1","agent_id":"ag-1","timestamp":"2026-12-05T00:00:00Z","sequence_number":1,"speaker":"agent","text":"Hello"}'
+                  placeholder='[{"event_id":"ev-1","call_id":"call-1","agent_id":"ag-1","timestamp":"2026-12-05T00:00:00Z","sequence_number":1,"speaker":"agent","text":"Hello"}]'
                 />
               </FormField>
 
-              {pastePreview.preview.length > 0 && (
-                <div className="vg-table-wrap">
-                  <table className="vg-table">
-                    <thead>
-                      <tr>
-                        <th>Line</th>
-                        <th>Call ID</th>
-                        <th>Event ID</th>
-                        <th>Seq</th>
-                        <th>Speaker</th>
-                        <th>Text Preview / Validation</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {pastePreview.preview.map((row) => (
-                        <tr key={row.line}>
-                          <td>{row.line}</td>
-                          <td><code>{row.call_id}</code></td>
-                          <td><code>{row.event_id}</code></td>
-                          <td>{row.sequence_number}</td>
-                          <td>{row.speaker}</td>
-                          <td>
-                            {row.error ? <span className="vg-text-danger">{row.error}</span> : row.text}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              <div>
+              <div className="vg-confirm-actions" style={{ justifyContent: "flex-start" }}>
                 <button
                   type="button"
                   className="vg-btn vg-btn-primary"
                   disabled={!canSubmitBatch}
                   onClick={() => setBatchConfirmOpen(true)}
                 >
-                  {batchUploading
-                    ? "Streaming Batch..."
-                    : batchFile
-                    ? `Stream & Finalize ${batchFile.name}`
-                    : `Submit & Finalize (${pastePreview.lineCount} items)`}
+                  {isImporting ? "Streaming Import in Progress..." : "Start Streaming Import & Finalize"}
                 </button>
+                {isImporting && (
+                  <button type="button" className="vg-btn vg-btn-danger" onClick={handleCancelImport}>
+                    Cancel Import
+                  </button>
+                )}
               </div>
             </div>
+
+            {importSnapshot && (
+              <div className="vg-page-stack" style={{ marginTop: "1.25rem" }}>
+                <div className="vg-finding-head">
+                  <div>
+                    <strong>Stream Progress ({importSnapshot.format.toUpperCase()}):</strong>{" "}
+                    <span>{importSnapshot.phase.replace(/_/g, " ")}</span>
+                  </div>
+                  <span className="vg-muted">
+                    {importSnapshot.bytesRead.toLocaleString()} / {importSnapshot.totalBytes.toLocaleString()} bytes (
+                    {bytePct}%)
+                  </span>
+                </div>
+
+                <div
+                  className="vg-stacked-bar"
+                  role="progressbar"
+                  aria-valuenow={bytePct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="File bytes read progress"
+                >
+                  <div className="vg-stack-seg vg-stack-blue" style={{ width: `${bytePct}%` }} />
+                </div>
+
+                <div className="vg-kv-grid">
+                  <div className="vg-kv-item">
+                    <span className="vg-muted">Records Parsed</span>
+                    <strong>{importSnapshot.parsedCount}</strong>
+                  </div>
+                  <div className="vg-kv-item">
+                    <span className="vg-muted">Submitted to Server</span>
+                    <strong>{importSnapshot.submittedCount}</strong>
+                  </div>
+                  <div className="vg-kv-item">
+                    <span className="vg-muted">Validated on Server</span>
+                    <strong>{importSnapshot.acceptedCount}</strong>
+                  </div>
+                  <div className="vg-kv-item">
+                    <span className="vg-muted">Rejected / Invalid</span>
+                    <strong className={importSnapshot.rejectedCount > 0 ? "vg-text-danger" : ""}>
+                      {importSnapshot.rejectedCount}
+                    </strong>
+                  </div>
+                  <div className="vg-kv-item">
+                    <span className="vg-muted">Pending Upload</span>
+                    <strong>{importSnapshot.pendingUploadCount}</strong>
+                  </div>
+                  <div className="vg-kv-item">
+                    <span className="vg-muted">Active Upload Chunks</span>
+                    <strong>{importSnapshot.activeUploads}</strong>
+                  </div>
+                </div>
+
+                {importSnapshot.recentErrors.length > 0 && (
+                  <div>
+                    <div className="vg-finding-head" style={{ marginBottom: "0.5rem" }}>
+                      <strong>
+                        Validation / Parse Errors ({importSnapshot.totalClientErrors} total; showing up to{" "}
+                        {importSnapshot.recentErrors.length})
+                      </strong>
+                      <button type="button" className="vg-btn vg-btn-secondary" onClick={handleDownloadErrors}>
+                        Download Error Report (.json)
+                      </button>
+                    </div>
+                    <div className="vg-finding-list">
+                      {importSnapshot.recentErrors.slice(0, 10).map((err, i) => (
+                        <div key={i} className="vg-alert vg-alert-error" style={{ marginBottom: 0 }}>
+                          Record #{err.index}
+                          {err.line != null ? ` (line ${err.line})` : ""}: {err.error}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* Durable Batch Monitoring */}
@@ -840,8 +770,8 @@ export function IngestionPage({
               <div>
                 <h3 className="vg-card-title">Durable Batch Job Monitor</h3>
                 <p className="vg-muted">
-                  Track persisted batch status and paginated items. Note: <code>ACCEPTED</code> confirms durable intake
-                  into PostgreSQL/outbox; downstream Kafka &amp; AI audits run asynchronously.
+                  Persisted server-side state. Note: <code>ACCEPTED</code> confirms durable intake into PostgreSQL/outbox;
+                  downstream Kafka &amp; AI compliance audits complete asynchronously.
                 </p>
               </div>
             </div>
@@ -870,7 +800,7 @@ export function IngestionPage({
               <div className="vg-page-stack">
                 <div className="vg-finding-head">
                   <div>
-                    <strong>Batch:</strong> <code>{activeBatch.batch_id}</code> • Progress:{" "}
+                    <strong>Batch:</strong> <code>{activeBatch.batch_id}</code> • Intake Progress:{" "}
                     <strong>{activeBatch.progress_pct}%</strong>
                   </div>
                   <div className="vg-finding-badges">
@@ -1040,14 +970,14 @@ export function IngestionPage({
 
           <ConfirmationDialog
             open={batchConfirmOpen}
-            title="Confirm Streaming Batch Submission"
+            title="Confirm Streaming Batch Import"
             message={
               batchFile
-                ? `Stream "${batchFile.name}" into a new durable batch job and finalize for asynchronous ingestion?`
-                : `Stream ${pastePreview.lineCount} transcript item(s) into a new durable batch job and finalize?`
+                ? `Stream "${batchFile.name}" (${(batchFile.size / 1024).toFixed(1)} KB, ${detectedFormat}) via Web Worker into a new durable batch job?`
+                : `Stream pasted ${detectedFormat} transcript records via Web Worker into a new durable batch job?`
             }
             confirmLabel="Start Streaming Import"
-            busy={batchUploading}
+            busy={isImporting}
             onConfirm={() => void handleBatchConfirm()}
             onCancel={() => setBatchConfirmOpen(false)}
           />

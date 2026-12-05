@@ -52,6 +52,8 @@ def test_no_500_limit_in_schema_or_frontend() -> None:
     assert "max_length=500" not in ingestion_tsx
     assert "list.length > 500" not in ingestion_tsx
     assert "up to 500" not in ingestion_tsx
+    assert "file.text()" not in ingestion_tsx
+    assert "JSON.parse(fullText)" not in ingestion_tsx
 
 
 def test_legacy_batch_endpoint_accepts_over_500_items() -> None:

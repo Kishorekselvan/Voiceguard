@@ -191,7 +191,11 @@ docker compose --profile redis down -v
 ```
 
 ### Durable Unlimited-Item Batch Ingestion (Transcript-Only)
-VoiceGuard's input boundary is **transcript text** (`TranscriptEventIn`) plus **authenticated workflow events** (`WorkflowEventIn`); raw audio/STT is not supported. Logical batches have **no fixed item-count limit** (supporting 1, 1,000, 100,000+ items via bounded-memory NDJSON streaming and `batch-worker` chunked ingestion):
+VoiceGuard's input boundary is **transcript text** (`TranscriptEventIn`) plus **authenticated workflow events** (`WorkflowEventIn`); raw audio/STT is not supported. Logical batches have **no fixed item-count limit** (supporting 1, 1,000, 100,000+ items):
+
+- **Frontend Web Worker Streaming (`.json`, `.jsonl`, `.ndjson`):** [importWorker.ts](file:///c:/Users/kisho/OneDrive/Documents/Projects/VoiceGuard/frontend/src/import/importWorker.ts) streams `File` chunks in a background Web Worker using `@streamparser/json@0.0.26` (`keepStack: false`, `paths: ["$.*"]`) for `.json` top-level arrays and incremental UTF-8 line parsing for `.jsonl`/`.ndjson`—never calling full-file `JSON.parse`.
+- **Bounded Backpressure Pipeline:** Pull-based `PULL` protocol bounds memory to `windowSize=200` records, `uploadConcurrency=2`, `chunkBytes=64KB`, and `maxRetainedErrors=200`. While total record count is unknown, the UI shows byte-based progress, parsed/submitted/validated/rejected counts, cancellation, and error-report download.
+- **Single-Node Prototype Trade-Offs:** Kafka runs with replication factor `1` (`RF=1`) and a single PostgreSQL 16 instance; per-line safeguards (`BATCH_MAX_LINE_BYTES=65536`, `BATCH_STREAM_FLUSH_SIZE=100`, `BATCH_WORKER_CHUNK_SIZE=100`) bound resource usage without capping logical batch item count.
 
 - `POST /api/v1/batches` — Create a durable `BatchJob` (`CREATED`)
 - `POST /api/v1/batches/{batch_id}/items` — Add a single `TranscriptEventIn` item
