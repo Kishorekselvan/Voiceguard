@@ -65,7 +65,7 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 - **No Groq API key required**: The hosted Cloudflare proxy holds the provider key (`AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret).
 
 ### 1. End-to-End Sample Evaluation (`make run`)
-Builds and starts PostgreSQL, Kafka, migrations, FastAPI, workers, and the React dashboard, then executes the reproducible evaluation across both the deterministic synthetic scenarios (`data/samples/synthetic_conversations.json`) and a bounded 150-turn raw batch extracted from `datasets/raw/insure_dial` (`data/samples/insure_dial_raw_sample.ndjson`):
+Builds and starts PostgreSQL, Kafka, migrations, FastAPI, workers, and the React dashboard, then executes the reproducible evaluation across both the deterministic synthetic scenarios (`data/samples/synthetic_conversations.json`) and a bounded 2,000-turn raw batch extracted from `datasets/raw/insure_dial` (`data/samples/insure_dial_raw_sample.ndjson`):
 ```bash
 make run
 ```

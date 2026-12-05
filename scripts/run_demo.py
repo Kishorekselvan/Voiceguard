@@ -14,7 +14,7 @@ from voiceguard.observability.logging import redact_sensitive_text
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 SAMPLES_PATH = Path(os.getenv("DEMO_SAMPLES_PATH", "data/samples/synthetic_conversations.json"))
 RAW_BATCH_PATH = Path(os.getenv("DEMO_RAW_BATCH_PATH", "data/samples/insure_dial_raw_sample.ndjson"))
-RAW_BATCH_LIMIT = int(os.getenv("DEMO_RAW_BATCH_LIMIT", "150"))
+RAW_BATCH_LIMIT = int(os.getenv("DEMO_RAW_BATCH_LIMIT", "2000"))
 INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
