@@ -13,6 +13,8 @@ from voiceguard.observability.logging import redact_sensitive_text
 
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 SAMPLES_PATH = Path(os.getenv("DEMO_SAMPLES_PATH", "data/samples/synthetic_conversations.json"))
+RAW_BATCH_PATH = Path(os.getenv("DEMO_RAW_BATCH_PATH", "data/samples/insure_dial_raw_sample.ndjson"))
+RAW_BATCH_LIMIT = int(os.getenv("DEMO_RAW_BATCH_LIMIT", "150"))
 INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
@@ -208,6 +210,80 @@ def validate_demo_results(
     return failures
 
 
+def run_raw_dataset_batch(
+    client: httpx.Client,
+    ingest_headers: dict[str, str],
+    batch_path: Path,
+    limit: int,
+) -> list[str]:
+    """Stream a bounded slice of raw dataset turns through the durable batch ingestion API."""
+    if limit <= 0 or not batch_path.exists():
+        return []
+
+    lines: list[str] = []
+    with batch_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            lines.append(stripped)
+            if len(lines) >= limit:
+                break
+    if not lines:
+        return []
+
+    create_resp = client.post("/api/v1/batches?source_type=DATASET_RAW", headers=ingest_headers)
+    create_resp.raise_for_status()
+    batch_id = create_resp.json()["batch_id"]
+
+    ndjson_payload = ("\n".join(lines) + "\n").encode("utf-8")
+    bulk_headers = {**ingest_headers, "Content-Type": "application/x-ndjson"}
+    bulk_resp = client.post(
+        f"/api/v1/batches/{batch_id}/items:bulk",
+        content=ndjson_payload,
+        headers=bulk_headers,
+    )
+    bulk_resp.raise_for_status()
+    bulk_info = bulk_resp.json()
+
+    fin_resp = client.post(f"/api/v1/batches/{batch_id}/finalize", headers=ingest_headers)
+    fin_resp.raise_for_status()
+
+    deadline = time.time() + 90.0
+    batch_status: dict[str, Any] = {}
+    while time.time() < deadline:
+        st_resp = client.get(f"/api/v1/batches/{batch_id}", headers=ingest_headers)
+        st_resp.raise_for_status()
+        batch_status = st_resp.json()
+        if batch_status.get("status") in ("COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"):
+            break
+        time.sleep(0.5)
+
+    print("\n" + "-" * 72)
+    print("RAW DATASET BATCH INGESTION (datasets/raw/insure_dial sample)")
+    print("-" * 72)
+    print(
+        f"Batch: {batch_id} | Source: {batch_path} | Lines Submitted: {len(lines)} "
+        f"| Validated: {bulk_info.get('validated')} | Duplicates: {bulk_info.get('duplicates')} "
+        f"| Rejected: {bulk_info.get('rejected')}\n"
+        f"  Status: {batch_status.get('status')} | Total: {batch_status.get('total_received')} "
+        f"| Accepted: {batch_status.get('accepted_count')} | Duplicates: {batch_status.get('duplicate_count')} "
+        f"| Failed: {batch_status.get('failed_count')} | Rejected: {batch_status.get('rejected_count')}"
+    )
+
+    batch_failures: list[str] = []
+    if batch_status.get("status") != "COMPLETED":
+        batch_failures.append(
+            f"[RAW_BATCH] Expected batch status='COMPLETED', got {batch_status.get('status')!r}."
+        )
+    if int(batch_status.get("failed_count", 0)) != 0 or int(batch_status.get("rejected_count", 0)) != 0:
+        batch_failures.append(
+            f"[RAW_BATCH] Expected failed_count=0 and rejected_count=0, got "
+            f"failed={batch_status.get('failed_count')}, rejected={batch_status.get('rejected_count')}."
+        )
+    return batch_failures
+
+
 def main() -> int:
     scenarios = json.loads(SAMPLES_PATH.read_text(encoding="utf-8"))
     total_events = sum(len(sc["events"]) for sc in scenarios)
@@ -320,6 +396,8 @@ def main() -> int:
             if rev_resp.status_code == 200:
                 ai_reviews = rev_resp.json()
 
+        batch_failures = run_raw_dataset_batch(client, ingest_headers, RAW_BATCH_PATH, RAW_BATCH_LIMIT)
+
         metrics = client.get("/api/v1/metrics").json()
         failures = validate_demo_results(
             scenarios,
@@ -331,6 +409,7 @@ def main() -> int:
             expected_guard_model=expected_guard_model,
             metrics=metrics,
         )
+        failures.extend(batch_failures)
         print("\n" + "-" * 72)
         print("PIPELINE METRICS")
         print("-" * 72)

@@ -251,6 +251,8 @@ services:
       VOICEGUARD_REVIEWER_TOKEN: ${API_REVIEWER_TOKEN:-dev-reviewer-token}
       VOICEGUARD_WORKFLOW_TOKEN: ${API_WORKFLOW_TOKEN:-dev-workflow-token}
       DEMO_SAMPLES_PATH: data/samples/synthetic_conversations.json
+      DEMO_RAW_BATCH_PATH: data/samples/insure_dial_raw_sample.ndjson
+      DEMO_RAW_BATCH_LIMIT: ${DEMO_RAW_BATCH_LIMIT:-150}
     restart: "no"
 
   frontend:

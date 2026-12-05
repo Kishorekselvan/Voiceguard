@@ -64,22 +64,27 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 - **Outbound HTTPS access** (for the hosted Cloudflare AI proxy; deterministic pipeline still succeeds if unreachable)
 - **No Groq API key required**: The hosted Cloudflare proxy holds the provider key (`AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret).
 
-### 1. Normal Application Startup (No Sample Data)
-Starts PostgreSQL, Kafka, migrations, FastAPI, workers, and the React dashboard without inserting any synthetic records:
+### 1. End-to-End Sample Evaluation (`make run`)
+Builds and starts PostgreSQL, Kafka, migrations, FastAPI, workers, and the React dashboard, then executes the reproducible evaluation across both the deterministic synthetic scenarios (`data/samples/synthetic_conversations.json`) and a bounded 150-turn raw batch extracted from `datasets/raw/insure_dial` (`data/samples/insure_dial_raw_sample.ndjson`):
 ```bash
 make run
 ```
 - **Dashboard:** `http://127.0.0.1:8080`
 - **API:** `http://127.0.0.1:8000`
 
-### 2. Synthetic Demonstration (Against Running Stack)
-Explicitly submits the included synthetic conversations (`data/samples/synthetic_conversations.json`) to the already-running VoiceGuard platform:
+### 2. Clean Application Startup (No Sample Data)
+Starts PostgreSQL, Kafka, migrations, FastAPI, workers, and the React dashboard without inserting any synthetic or sample records:
+```bash
+make start
+```
+
+### 3. Synthetic & Raw Batch Demo (Against Running Stack)
+Explicitly submits the deterministic synthetic scenarios (`data/samples/synthetic_conversations.json`) and raw `INSURE-Dial` batch sample (`data/samples/insure_dial_raw_sample.ndjson`) to an already-running VoiceGuard platform:
 ```bash
 make demo
 ```
 
-### 3. Complete Evaluator Workflow (Startup + Evaluation)
-Starts the application and executes the reproducible synthetic evaluation sequentially, leaving the platform running afterward:
+### 4. Evaluator Alias
 ```bash
 make evaluate
 ```
@@ -124,9 +129,9 @@ These are **prototype local testing tokens** (replace before any non-local deplo
 7. **Deterministic Invariants**: Deterministic `NON_COMPLIANT` findings are never downgraded, and deterministic `NEEDS_REVIEW` findings are never cleared to `COMPLIANT` by an AI `SAFE` verdict.
 
 ### Development & Testing Commands
-- **Start Application (clean DB):** `make run`
-- **Run Synthetic Demo:** `make demo`
-- **Full Evaluator Run:** `make evaluate`
+- **End-to-End Evaluation Run:** `make run` (or `make evaluate`)
+- **Start Application (clean DB):** `make start`
+- **Run Sample Demo:** `make demo`
 - **Full AI Stack:** `make run-ai` (`docker compose up --build -d --wait`)
 - **Containerized Unit & Invariant Tests (offline):** `make test`
 - **Containerized Lint:** `make lint`
