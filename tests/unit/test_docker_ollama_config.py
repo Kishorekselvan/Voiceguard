@@ -40,8 +40,32 @@ def test_docker_compose_uses_cloudflare_proxy_and_optional_ollama() -> None:
         env = services[svc_name].get("environment", {})
         assert "GROQ_API_KEY" not in env
 
-    # Host port mappings live in docker-compose.override.yml
+    # Demo service is isolated behind the 'demo' profile so normal startup inserts no sample data
+    assert services["demo"]["profiles"] == ["demo"]
+
+    # Frontend uses its own image
+    assert services["frontend"]["image"] == "voiceguard-frontend:local"
+
+    # Host port mappings: default override exposes only api and frontend; infra ports live in host-ports override
     override = yaml.safe_load(Path("docker-compose.override.yml").read_text(encoding="utf-8"))
     assert "ports" in override["services"]["api"]
-    assert "ports" in override["services"]["postgres"]
-    assert "ports" in override["services"]["kafka"]
+    assert "ports" in override["services"]["frontend"]
+    for infra in ("postgres", "kafka", "redis"):
+        assert infra not in override["services"]
+
+    host_ports = yaml.safe_load(Path("docker-compose.host-ports.yml").read_text(encoding="utf-8"))
+    for infra in ("postgres", "kafka", "redis"):
+        assert "ports" in host_ports["services"][infra]
+
+
+def test_startup_scripts_separate_app_from_demo() -> None:
+    start_script = Path("scripts/start_stack.sh").read_text(encoding="utf-8")
+    demo_script = Path("scripts/run_demo.sh").read_text(encoding="utf-8")
+    eval_script = Path("scripts/run_eval.sh").read_text(encoding="utf-8")
+
+    assert "run_demo.py" not in start_script
+    assert "run --rm demo" not in start_script
+    assert "--profile demo" not in start_script
+    assert "--profile demo run --rm demo" in demo_script
+    assert "start_stack.sh" in eval_script
+    assert "run_demo.sh" in eval_script

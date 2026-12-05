@@ -1,9 +1,15 @@
-.PHONY: run run-ai test lint down
+.PHONY: run demo evaluate run-ai test lint down
 
 SHELL := bash
-EVAL_PROJECT ?= voiceguard-eval
+EVAL_PROJECT ?= voiceguard
 
 run:
+	EVAL_PROJECT=$(EVAL_PROJECT) bash scripts/start_stack.sh
+
+demo:
+	EVAL_PROJECT=$(EVAL_PROJECT) bash scripts/run_demo.sh
+
+evaluate:
 	EVAL_PROJECT=$(EVAL_PROJECT) bash scripts/run_eval.sh
 
 run-ai:

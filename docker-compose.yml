@@ -225,6 +225,7 @@ services:
 
   demo:
     image: voiceguard:local
+    profiles: ["demo"]
     command: ["python", "scripts/run_demo.py"]
     depends_on:
       api:

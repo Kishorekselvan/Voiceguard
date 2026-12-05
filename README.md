@@ -57,17 +57,50 @@ Authoritative schema managed via Alembic (`alembic.ini`, `migrations/versions/00
 
 ---
 
-## Quick Start (One-Command Evaluator Execution)
+## Quick Start
 
 ### Preconditions
-- **Docker** (Docker Desktop / Docker Engine with BuildKit), **`make`**, and **`bash`** (Git Bash on Windows)
+- **Docker** (Docker Desktop / Docker Engine with BuildKit), **`make`** (optional on Windows), and **`bash`** (Git Bash on Windows)
 - **Outbound HTTPS access** (for the hosted Cloudflare AI proxy; deterministic pipeline still succeeds if unreachable)
 - **No Groq API key required**: The hosted Cloudflare proxy holds the provider key (`AI_PROXY_TOKEN=voiceguard-eval` is a public routing/bot-filter header, not a secret).
 
+### 1. Normal Application Startup (No Sample Data)
+Starts PostgreSQL, Kafka, migrations, FastAPI, workers, and the React dashboard without inserting any synthetic records:
 ```bash
 make run
 ```
-*(Or on Windows without `make`: `bash scripts/run_eval.sh` — builds backend + frontend, runs the sample audit in ~23s, prints `VoiceGuard Dashboard: http://127.0.0.1:8080`, and keeps the stack running. Stop with `make down`.)*
+- **Dashboard:** `http://127.0.0.1:8080`
+- **API:** `http://127.0.0.1:8000`
+
+### 2. Synthetic Demonstration (Against Running Stack)
+Explicitly submits the included synthetic conversations (`data/samples/synthetic_conversations.json`) to the already-running VoiceGuard platform:
+```bash
+make demo
+```
+
+### 3. Complete Evaluator Workflow (Startup + Evaluation)
+Starts the application and executes the reproducible synthetic evaluation sequentially, leaving the platform running afterward:
+```bash
+make evaluate
+```
+
+### Windows PowerShell (Without GNU Make)
+GNU Make is not installed by default on Windows. Use Git Bash directly:
+```powershell
+# Normal startup (no sample data)
+& "C:\Program Files\Git\bin\bash.exe" scripts/start_stack.sh
+
+# Explicit synthetic demo (requires stack already running)
+& "C:\Program Files\Git\bin\bash.exe" scripts/run_demo.sh
+
+# Complete evaluator workflow (startup + demo)
+& "C:\Program Files\Git\bin\bash.exe" scripts/run_eval.sh
+
+# Stop application without deleting database volumes
+docker compose -p voiceguard -f docker-compose.yml -f docker-compose.override.yml down --remove-orphans
+```
+
+*(Note: Default `docker-compose.override.yml` exposes only `127.0.0.1:8080` and `127.0.0.1:8000`. To expose PostgreSQL `5432`, Kafka `9092`, and Redis `6379` on localhost for host-side integration tests or benchmarks, include `-f docker-compose.host-ports.yml`.)*
 
 ### Dashboard Login (Prototype Dev/Test Tokens)
 These are **prototype local testing tokens** (replace before any non-local deployment):
@@ -91,10 +124,13 @@ These are **prototype local testing tokens** (replace before any non-local deplo
 7. **Deterministic Invariants**: Deterministic `NON_COMPLIANT` findings are never downgraded, and deterministic `NEEDS_REVIEW` findings are never cleared to `COMPLIANT` by an AI `SAFE` verdict.
 
 ### Development & Testing Commands
-- **Full AI Stack**: `make run-ai` (`docker compose up --build -d --wait`)
-- **Containerized Unit & Invariant Tests (offline)**: `make test`
-- **Containerized Lint**: `make lint`
-- **Stop Stack (preserving DB volumes)**: `make down`
+- **Start Application (clean DB):** `make run`
+- **Run Synthetic Demo:** `make demo`
+- **Full Evaluator Run:** `make evaluate`
+- **Full AI Stack:** `make run-ai` (`docker compose up --build -d --wait`)
+- **Containerized Unit & Invariant Tests (offline):** `make test`
+- **Containerized Lint:** `make lint`
+- **Stop Stack (preserving DB volumes):** `make down`
 
 ### Benchmarking (Run-ID Isolated)
 ```powershell

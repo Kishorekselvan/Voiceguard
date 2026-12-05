@@ -1,7 +1,7 @@
 import type { AIReviewTaskOut, CallSummaryOut, MetricsOut, ViolationOut } from "../types/api";
 import type { NavPage } from "../types/navigation";
 import { CallStatusDonutChart, PolicyViolationBarChart } from "../components/charts/ComplianceCharts";
-import { ChartCard, LoadingSkeleton } from "../components/ui/CardsAndStates";
+import { ChartCard, EmptyState, LoadingSkeleton } from "../components/ui/CardsAndStates";
 import { MetricCard } from "../components/ui/MetricCard";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { Timeline, type TimelineEntry } from "../components/ui/Timeline";
@@ -75,6 +75,23 @@ export function OverviewPage({
 
   return (
     <div className="vg-page-stack">
+      {/* Empty State when zero calls exist */}
+      {metrics.total_calls === 0 && (
+        <EmptyState
+          title="No calls ingested yet"
+          description="VoiceGuard is ready. Submit a transcript through Transcript Ingestion or run `make demo` to evaluate synthetic conversations."
+          action={
+            <button
+              type="button"
+              className="vg-btn vg-btn-primary"
+              onClick={() => onOpenIngestionTab("single")}
+            >
+              Submit First Transcript
+            </button>
+          }
+        />
+      )}
+
       {/* Quick Actions */}
       <section className="vg-card vg-quick-actions" aria-label="Quick Actions">
         <div className="vg-quick-title">Quick Actions</div>
