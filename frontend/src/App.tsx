@@ -104,7 +104,9 @@ export default function App() {
       setReadyError("");
     } catch (err) {
       setReady(null);
-      setReadyError(err instanceof Error ? err.message : "Backend readiness check failed.");
+      const msg = err instanceof Error ? err.message : "Backend readiness check failed.";
+      const transient = /\b(502|503|504)\b|fetch|network|connect/i.test(msg);
+      setReadyError(transient ? "Connecting to VoiceGuard API..." : msg);
     }
   }, []);
 
@@ -304,7 +306,12 @@ export default function App() {
 
   useEffect(() => {
     void checkReady();
-  }, [checkReady]);
+    if (ready !== null) return;
+    const id = window.setInterval(() => {
+      void checkReady();
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [checkReady, ready]);
 
   useEffect(() => {
     if (!authenticated || activePage !== "overview") return;

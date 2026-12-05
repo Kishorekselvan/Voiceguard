@@ -14,7 +14,7 @@ from voiceguard.observability.logging import redact_sensitive_text
 API_URL = os.getenv("VOICEGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
 SAMPLES_PATH = Path(os.getenv("DEMO_SAMPLES_PATH", "data/samples/synthetic_conversations.json"))
 RAW_BATCH_PATH = Path(os.getenv("DEMO_RAW_BATCH_PATH", "data/samples/insure_dial_raw_sample.ndjson"))
-RAW_BATCH_LIMIT = int(os.getenv("DEMO_RAW_BATCH_LIMIT", "2000"))
+RAW_BATCH_LIMIT = int(os.getenv("DEMO_RAW_BATCH_LIMIT", "500"))
 INGEST_TOKEN = os.getenv("VOICEGUARD_INGEST_TOKEN", os.getenv("API_INGEST_TOKEN", "dev-ingest-token"))
 REVIEWER_TOKEN = os.getenv("VOICEGUARD_REVIEWER_TOKEN", os.getenv("API_REVIEWER_TOKEN", "dev-reviewer-token"))
 
@@ -216,8 +216,8 @@ def run_raw_dataset_batch(
     batch_path: Path,
     limit: int,
 ) -> list[str]:
-    """Stream a bounded slice of raw dataset turns through the durable batch ingestion API."""
-    if limit <= 0 or not batch_path.exists():
+    """Stream a bounded (or unlimited when limit=0) slice of raw dataset turns through the durable batch API."""
+    if limit < 0 or not batch_path.exists():
         return []
 
     lines: list[str] = []
@@ -227,7 +227,7 @@ def run_raw_dataset_batch(
             if not stripped:
                 continue
             lines.append(stripped)
-            if len(lines) >= limit:
+            if limit > 0 and len(lines) >= limit:
                 break
     if not lines:
         return []
@@ -259,6 +259,10 @@ def run_raw_dataset_batch(
             break
         time.sleep(0.5)
 
+    page_resp = client.get(f"/api/v1/batches/{batch_id}/items?limit=50&offset=0", headers=ingest_headers)
+    page_resp.raise_for_status()
+    page_items = page_resp.json()
+
     print("\n" + "-" * 72)
     print("RAW DATASET BATCH INGESTION (datasets/raw/insure_dial sample)")
     print("-" * 72)
@@ -268,7 +272,8 @@ def run_raw_dataset_batch(
         f"| Rejected: {bulk_info.get('rejected')}\n"
         f"  Status: {batch_status.get('status')} | Total: {batch_status.get('total_received')} "
         f"| Accepted: {batch_status.get('accepted_count')} | Duplicates: {batch_status.get('duplicate_count')} "
-        f"| Failed: {batch_status.get('failed_count')} | Rejected: {batch_status.get('rejected_count')}"
+        f"| Failed: {batch_status.get('failed_count')} | Rejected: {batch_status.get('rejected_count')} "
+        f"| Page1 Items: {len(page_items)}"
     )
 
     batch_failures: list[str] = []

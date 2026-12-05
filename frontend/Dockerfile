@@ -4,7 +4,7 @@ WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
-    npm ci
+    npm ci --no-audit --no-fund
 
 COPY tsconfig.json vite.config.ts index.html ./
 COPY src ./src
@@ -17,5 +17,5 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 
 EXPOSE 80
 
-HEALTHCHECK --interval=5s --timeout=3s --retries=10 --start-period=3s \
+HEALTHCHECK --interval=1s --timeout=2s --retries=10 --start-period=1s \
   CMD wget -q -O /dev/null http://127.0.0.1:80/ || exit 1
