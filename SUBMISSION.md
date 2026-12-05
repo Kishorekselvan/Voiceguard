@@ -4,7 +4,7 @@
 **Candidate Name:** Kishore K  
 **Institution & Roll Identifier:** College of Engineering, Guindy | 2023103533  
 **GitHub Repository:** https://github.com/Kishorekselvan/Voiceguard  
-**Target Commit Hash:** `849f18434981256fca6bb0cc6521ff2f573f8d5c`
+**Target Commit Hash:** `a3528c0ce31af29dadd52cee134e839db5b6a21d`
 
 ## 1. Problem Definition
 
@@ -44,7 +44,7 @@ PostgreSQL is the source of truth; transcript events and outbox records commit a
 
 ## 6. Empirical Benchmarks and Performance Metrics
 
-- **Cold-start and E2E (`BUILD_NO_CACHE=1`, pruned cache):** **56.85s** total (~43s build/startup + 8s evaluation) across 5 synthetic scenarios (10 events) and 150 raw `INSURE-Dial` turns, with `0` DLQ events.
+- **Cold-start and E2E (`BUILD_NO_CACHE=1`, pruned cache):** ~43s cold build/startup (150-turn baseline total **56.85s**); expanded 2,000-turn `INSURE-Dial` + 5 synthetic scenario (10 events) evaluation completes in **43s** with `0` DLQ events.
 - **Automated backend suite:** `pytest -m "not integration" -q` (**136 passed, 1 skipped**); Ruff (**0 errors**).
 - **Frontend tests:** **12 passed**, including 100,000-record Web Worker JSON streaming.
 
@@ -65,6 +65,6 @@ These measure prototype behavior rather than a production 100,000-call/day load 
 2. **Trusted workflow verification:** Prevented transcript metadata from spoofing KYC verification or handover completion.
 3. **Durable event processing:** Used PostgreSQL transactional outbox and Kafka instead of non-atomic dual writes.
 4. **Scalable batch ingestion:** Added incremental Web Worker parsing and bounded uploads for large JSON, JSONL, and NDJSON imports without full-file materialization.
-5. **Schema mismatch diagnosis:** AI-generated batch code placed `source_file` at top-level `metadata` and queried nonexistent status fields (`total_items`, `failed_items`). Checking against `TranscriptEventIn` and `BatchStatusOut` fixed both (`metadata.extensions` and `total_received`/`failed_count`), completing 150/150 records with `COMPLETED` status.
+5. **Schema mismatch diagnosis:** AI-generated batch code placed `source_file` at top-level `metadata` and queried nonexistent status fields (`total_items`, `failed_items`). Checking against `TranscriptEventIn` and `BatchStatusOut` fixed both (`metadata.extensions` and `total_received`/`failed_count`), completing 2,000/2,000 records with `COMPLETED` status.
 
 VoiceGuard prioritizes verifiable invariants, durable processing, and graceful degradation over probabilistic AI alone.
