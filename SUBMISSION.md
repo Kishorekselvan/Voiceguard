@@ -4,7 +4,7 @@
 **Candidate Name:** Kishore K  
 **Institution & Roll Identifier:** College of Engineering, Guindy | 2023103533  
 **GitHub Repository:** https://github.com/Kishorekselvan/Voiceguard  
-**Target Commit Hash:** `a3528c0ce31af29dadd52cee134e839db5b6a21d`
+**Target Commit Hash:** `4198aee301387ab6c1cf8d8d0ccfbc3877204c94`
 
 ## 1. Problem Definition
 
@@ -44,7 +44,7 @@ PostgreSQL is the source of truth; transcript events and outbox records commit a
 
 ## 6. Empirical Benchmarks and Performance Metrics
 
-- **Cold-start and E2E (`BUILD_NO_CACHE=1`, pruned cache):** ~43s cold build/startup (150-turn baseline total **56.85s**); expanded 2,000-turn `INSURE-Dial` + 5 synthetic scenario (10 events) evaluation completes in **43s** with `0` DLQ events.
+- **Cold & Warm Start (`BUILD_NO_CACHE=1` / cached):** **53.38s** median cold start across 3 pruned-image/cache runs (54.66s, 53.38s, 52.98s); **25.40s** median warm start across 5 cached builds (**19s** with `SKIP_BUILD=1`). Quick eval (`DEMO_RAW_BATCH_LIMIT=500`, `17.77s`) and full eval (`DEMO_RAW_BATCH_LIMIT=0`, 2,000 turns, `33.44s`) both pass with `0` DLQ events.
 - **Automated backend suite:** `pytest -m "not integration" -q` (**136 passed, 1 skipped**); Ruff (**0 errors**).
 - **Frontend tests:** **12 passed**, including 100,000-record Web Worker JSON streaming.
 
